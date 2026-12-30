@@ -4,25 +4,37 @@ const {
   Client,
   Events,
   GatewayIntentBits,
+  Partials,
   PermissionFlagsBits,
   REST,
   Routes,
 } = require("discord.js");
+const { randomUUID } = require("node:crypto");
 const { mkdirSync } = require("node:fs");
 const path = require("node:path");
+const { publishAnnouncement } = require("./announcement");
 const { command } = require("./commands");
+const { parseDateTime } = require("./dateTime");
 const { createDatabase } = require("./db");
+const {
+  buildAnnouncement,
+  buildMovieListPage,
+  buildNightListPage,
+  countdownContent,
+  countdownNeedsSync,
+} = require("./presentation");
 
 const helpText = [
   "**Movie Night Bot — commands**",
   "`/movie-night create` — schedule a night and post its countdown (Manage Server).",
-  "`/movie-night list` — find event IDs.",
-  "`/movie-night show event_id` — see movie options and their IDs.",
+  "`/movie-night list [page]` — find event IDs (5 per page).",
+  "`/movie-night show event_id [page]` — see movie options and their IDs (5 per page).",
   "`/movie-night add-movie event_id title` — add an option (Manage Server).",
   "`/movie-night remove-movie event_id movie_id` — remove an option (Manage Server).",
   "`/movie-night open-voting event_id` / `close-voting event_id` — manage voting (Manage Server).",
   "`/movie-night vote event_id movie_id` — vote or change your vote while voting is open.",
   "`/movie-night announce event_id` — post the result (Manage Server).",
+  "`/movie-night help` — show this command guide.",
   "`/movie-night privacy` — learn what data is stored.",
   "Use `show` to find movie IDs. Event dates must include a timezone, for example `2027-02-14T19:00+11:00`.",
 ].join("\n");
@@ -50,68 +62,76 @@ for (const name of requiredEnvironment) {
 const databasePath = path.resolve(process.env.DATABASE_PATH || "./data/movie-nights.sqlite");
 mkdirSync(path.dirname(databasePath), { recursive: true });
 const db = createDatabase(databasePath);
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+  partials: [Partials.Message],
+});
 let countdownUpdateRunning = false;
+let countdownUpdatePending = false;
+let countdownForceVerifyPending = false;
 
-function parseDateTime(value, label) {
-  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
-  const timestamp = Date.parse(value);
-  if (!hasTimezone || !Number.isFinite(timestamp)) {
-    throw new Error(`${label} must be a valid ISO 8601 date/time with an explicit timezone.`);
+async function synchronizeCountdowns(forceVerify) {
+  db.closeExpiredVoting(Date.now());
+  for (const night of db.listNights()) {
+    try {
+      const content = countdownContent(night);
+      if (!countdownNeedsSync(night, content, forceVerify)) {
+        continue;
+      }
+
+      const channel = await client.channels.fetch(night.channel_id);
+      if (!channel || !channel.isTextBased() || !channel.messages) {
+        throw new Error(`Countdown channel ${night.channel_id} is unavailable or is not a text channel.`);
+      }
+
+      let message = night.countdown_message_id
+        ? await channel.messages.fetch(night.countdown_message_id).catch((error) => {
+          if (error.code === 10008) return null;
+          throw error;
+        })
+        : null;
+
+      if (message) {
+        if (message.content !== content) {
+          await message.edit({ content, allowedMentions: { parse: [] } });
+        }
+        db.setCountdownContent(night.id, content);
+      } else {
+        message = await channel.send({ content, allowedMentions: { parse: [] } });
+        try {
+          db.setCountdownMessage(message.id, content, night.id);
+        } catch (error) {
+          await message.delete().catch((deleteError) =>
+            console.error(`Could not remove untracked countdown message ${message.id}:`, deleteError),
+          );
+          throw error;
+        }
+      }
+    } catch (error) {
+      console.error(`Could not update countdown for movie night #${night.id}:`, error);
+    }
   }
-  return timestamp;
 }
 
-function discordTime(timestamp, style = "F") {
-  return `<t:${Math.floor(timestamp / 1000)}:${style}>`;
-}
+async function updateCountdowns(forceVerify = false) {
+  if (countdownUpdateRunning) {
+    countdownUpdatePending = true;
+    if (forceVerify) {
+      countdownForceVerifyPending = true;
+    }
+    return;
+  }
 
-function countdownContent(night, now = Date.now()) {
-  const votingOpen = db.isVotingOpen(night, now);
-  const votingLine = now >= night.vote_deadline
-    ? "Voting: closed (deadline passed)"
-    : `Voting: ${votingOpen ? "open" : "not open"} — deadline ${discordTime(night.vote_deadline)} (${discordTime(night.vote_deadline, "R")})`;
-  const eventLine = now >= night.starts_at
-    ? `Movie night: started ${discordTime(night.starts_at, "R")}`
-    : `Movie night starts ${discordTime(night.starts_at)} (${discordTime(night.starts_at, "R")})`;
-  return `**Movie night #${night.id}: ${night.title}**\n${votingLine}\n${eventLine}`;
-}
-
-async function updateCountdowns() {
-  if (countdownUpdateRunning) return;
   countdownUpdateRunning = true;
   try {
-    db.closeExpiredVoting(Date.now());
-    for (const night of db.listNights()) {
-      try {
-        const channel = await client.channels.fetch(night.channel_id);
-        if (!channel || !channel.isTextBased() || !channel.messages) {
-          throw new Error(`Countdown channel ${night.channel_id} is unavailable or is not a text channel.`);
-        }
-
-        let message = night.countdown_message_id
-          ? await channel.messages.fetch(night.countdown_message_id).catch((error) => {
-            if (error.code === 10008) return null;
-            throw error;
-          })
-          : null;
-
-        if (message) {
-          await message.edit({
-            content: countdownContent(night),
-            allowedMentions: { parse: [] },
-          });
-        } else {
-          message = await channel.send({
-            content: countdownContent(night),
-            allowedMentions: { parse: [] },
-          });
-          db.setCountdownMessage(message.id, night.id);
-        }
-      } catch (error) {
-        console.error(`Could not update countdown for movie night #${night.id}:`, error);
-      }
-    }
+    let verify = forceVerify;
+    do {
+      countdownUpdatePending = false;
+      verify = verify || countdownForceVerifyPending;
+      countdownForceVerifyPending = false;
+      await synchronizeCountdowns(verify);
+      verify = false;
+    } while (countdownUpdatePending);
   } finally {
     countdownUpdateRunning = false;
   }
@@ -166,7 +186,7 @@ async function handleCreate(interaction) {
       content: countdownContent(night),
       allowedMentions: { parse: [] },
     });
-    db.setCountdownMessage(message.id, night.id);
+    db.setCountdownMessage(message.id, countdownContent(night), night.id);
   } catch (error) {
     if (message) {
       await message.delete().catch((deleteError) =>
@@ -193,9 +213,8 @@ async function handleInteraction(interaction) {
 
     if (subcommand === "list") {
       const nights = db.listNights().filter((night) => night.guild_id === interaction.guildId);
-      const content = nights.length
-        ? nights.map((night) => `**#${night.id} — ${night.title}** · ${discordTime(night.starts_at, "R")}`).join("\n")
-        : "There are no movie nights scheduled yet.";
+      const page = interaction.options.getInteger("page") || 1;
+      const content = buildNightListPage(nights, page);
       await interaction.reply({ content, ephemeral: true });
       return;
     }
@@ -212,13 +231,11 @@ async function handleInteraction(interaction) {
 
     if (subcommand === "show") {
       const night = getNight(interaction);
+      db.closeExpiredVoting(Date.now());
       const movies = db.listMovies(night.id);
-      const status = db.isVotingOpen(night) ? "open" : "closed";
-      const movieList = movies.length
-        ? movies.map((movie) => `**#${movie.id}** ${movie.title}`).join("\n")
-        : "No movie options yet.";
+      const page = interaction.options.getInteger("page") || 1;
       await interaction.reply({
-        content: `**Movie night #${night.id}: ${night.title}**\nVoting is **${status}**. Deadline: ${discordTime(night.vote_deadline)}\n${movieList}`,
+        content: buildMovieListPage(db.getNight(night.id), movies, page),
         ephemeral: true,
       });
       return;
@@ -231,12 +248,14 @@ async function handleInteraction(interaction) {
 
     if (subcommand === "add-movie") {
       if (night.announced_at) throw new Error("This movie night has already been announced.");
+      if (db.isAnnouncementInProgress(night)) throw new Error("An announcement is in progress; try again shortly.");
       const title = interaction.options.getString("title", true).trim();
       if (!title) throw new Error("Movie title cannot be empty.");
       const movie = db.addMovie(night.id, title);
       await interaction.reply({ content: `Added **${movie.title}** as movie #${movie.id}.`, ephemeral: true });
     } else if (subcommand === "remove-movie") {
       if (night.announced_at) throw new Error("This movie night has already been announced.");
+      if (db.isAnnouncementInProgress(night)) throw new Error("An announcement is in progress; try again shortly.");
       db.closeExpiredVoting(Date.now());
       const currentNight = db.getNight(night.id);
       const movieId = interaction.options.getInteger("movie_id", true);
@@ -251,6 +270,7 @@ async function handleInteraction(interaction) {
       db.closeExpiredVoting(Date.now());
       const currentNight = db.getNight(night.id);
       if (night.announced_at) throw new Error("This movie night has already been announced.");
+      if (db.isAnnouncementInProgress(currentNight)) throw new Error("An announcement is in progress; try again shortly.");
       if (currentNight.vote_deadline <= Date.now()) throw new Error("The voting deadline has passed.");
       if (db.listMovies(night.id).length === 0) throw new Error("Add at least one movie before opening voting.");
       db.setVotingOpen(night.id, true);
@@ -263,6 +283,7 @@ async function handleInteraction(interaction) {
     } else if (subcommand === "vote") {
       db.closeExpiredVoting(Date.now());
       const currentNight = db.getNight(night.id);
+      if (db.isAnnouncementInProgress(currentNight)) throw new Error("An announcement is in progress; voting is temporarily paused.");
       if (!db.isVotingOpen(currentNight)) throw new Error("Voting is not open for this movie night.");
       const movieId = interaction.options.getInteger("movie_id", true);
       const movie = db.getMovie(night.id, movieId);
@@ -277,18 +298,31 @@ async function handleInteraction(interaction) {
       });
     } else if (subcommand === "announce") {
       if (night.announced_at) throw new Error("The result for this movie night has already been announced.");
-      db.setVotingOpen(night.id, false);
-      const results = db.getResults(night.id);
-      const topVotes = results[0]?.votes || 0;
-      const winners = topVotes ? results.filter((result) => result.votes === topVotes) : [];
-      const announcement = winners.length
-        ? `🏆 **Movie night result: ${night.title}**\n${winners.map((winner) => `**${winner.title}** (${winner.votes} vote${winner.votes === 1 ? "" : "s"})`).join("\n")}`
-        : `**Movie night result: ${night.title}**\nNo votes were cast.`;
       await interaction.deferReply({ ephemeral: true });
-      const channel = await client.channels.fetch(night.channel_id);
-      if (!channel || !channel.isTextBased()) throw new Error("The movie-night channel is unavailable.");
-      await channel.send({ content: announcement, allowedMentions: { parse: [] } });
-      if (!db.markAnnounced(night.id)) throw new Error("The result was posted, but its announcement status could not be saved.");
+      const claimToken = randomUUID();
+      const announced = await publishAnnouncement(db, night.id, claimToken, async () => {
+        const results = db.getResults(night.id);
+        const topVotes = results[0]?.votes || 0;
+        const winners = topVotes ? results.filter((result) => result.votes === topVotes) : [];
+        const announcement = buildAnnouncement(night, winners);
+        const channel = await client.channels.fetch(night.channel_id);
+        if (!channel || !channel.isTextBased()) throw new Error("The movie-night channel is unavailable.");
+        const payload = {
+          content: announcement.content,
+          allowedMentions: { parse: [] },
+          nonce: String(night.id),
+          enforceNonce: true,
+        };
+        if (announcement.attachment) {
+          payload.files = [announcement.attachment];
+        }
+        await channel.send(payload);
+      });
+      if (!announced) {
+        const currentNight = db.getNight(night.id);
+        if (currentNight.announced_at) throw new Error("The result for this movie night has already been announced.");
+        throw new Error("Another administrator is announcing this movie night. Try again shortly.");
+      }
       await interaction.editReply({ content: `Posted the result for **${night.title}**.` });
       await updateCountdowns();
     }
@@ -312,7 +346,7 @@ async function initializeBot(readyClient) {
     Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, process.env.DISCORD_GUILD_ID),
     { body: [command.toJSON()] },
   );
-  await updateCountdowns();
+  await updateCountdowns(true);
   setInterval(() => {
     updateCountdowns().catch((error) => console.error("Countdown update failed:", error));
   }, 60_000);
@@ -331,6 +365,26 @@ client.on(Events.InteractionCreate, (interaction) => {
   handleInteraction(interaction).catch((error) => {
     console.error("Discord interaction failed:", error);
   });
+});
+
+client.on(Events.MessageDelete, (message) => {
+  if (db.clearCountdownMessage(message.id)) {
+    updateCountdowns().catch((error) =>
+      console.error("Could not recreate a deleted countdown message:", error),
+    );
+  }
+});
+
+client.on(Events.MessageBulkDelete, (messages) => {
+  let removedCountdown = false;
+  for (const message of messages.values()) {
+    removedCountdown = db.clearCountdownMessage(message.id) > 0 || removedCountdown;
+  }
+  if (removedCountdown) {
+    updateCountdowns().catch((error) =>
+      console.error("Could not recreate a deleted countdown message:", error),
+    );
+  }
 });
 
 client.on(Events.Error, (error) => console.error("Discord client error:", error));

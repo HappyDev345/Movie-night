@@ -1,5 +1,9 @@
 const assert = require("node:assert/strict");
+const { mkdtempSync, rmSync } = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { test } = require("node:test");
+const Database = require("better-sqlite3");
 const { createDatabase } = require("../src/db");
 
 function createNight(db, overrides = {}) {
@@ -66,5 +70,94 @@ test("voting closes at its deadline and removing a movie removes its votes", () 
     assert.deepEqual(db.getResults(night.id), []);
   } finally {
     db.close();
+  }
+});
+
+test("clearing a deleted countdown makes its event eligible for recreation", () => {
+  const db = createDatabase(":memory:");
+  try {
+    const night = createNight(db);
+    db.setCountdownMessage("countdown-1", "saved content", night.id);
+
+    assert.equal(db.clearCountdownMessage("countdown-1"), 1);
+    const updatedNight = db.getNight(night.id);
+    assert.equal(updatedNight.countdown_message_id, null);
+    assert.equal(updatedNight.countdown_content, null);
+  } finally {
+    db.close();
+  }
+});
+
+test("existing SQLite files gain new columns without losing their events", () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "movie-night-migration-"));
+  const databasePath = path.join(directory, "legacy.sqlite");
+  const legacyDb = new Database(databasePath);
+  legacyDb.exec(`
+    CREATE TABLE movie_nights (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      guild_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      starts_at INTEGER NOT NULL,
+      vote_deadline INTEGER NOT NULL,
+      voting_open INTEGER NOT NULL DEFAULT 0,
+      countdown_message_id TEXT,
+      announced_at INTEGER,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE movies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      night_id INTEGER NOT NULL REFERENCES movie_nights(id) ON DELETE CASCADE,
+      title TEXT NOT NULL COLLATE NOCASE,
+      UNIQUE (night_id, title)
+    );
+    CREATE TABLE votes (
+      night_id INTEGER NOT NULL REFERENCES movie_nights(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+      PRIMARY KEY (night_id, user_id)
+    );
+    INSERT INTO movie_nights
+      (id, title, guild_id, channel_id, starts_at, vote_deadline, voting_open, countdown_message_id, created_by, created_at)
+    VALUES (1, 'Existing event', 'guild-1', 'channel-1', 2000, 1000, 1, 'countdown-1', 'admin-1', 500);
+    INSERT INTO movies (id, night_id, title) VALUES (7, 1, 'Arrival');
+    INSERT INTO votes (night_id, user_id, movie_id) VALUES (1, 'member-1', 7);
+  `);
+  legacyDb.close();
+
+  try {
+    const db = createDatabase(databasePath);
+    try {
+      const event = db.getNight(1);
+      assert.equal(event.title, "Existing event");
+      assert.equal(event.voting_open, 1);
+      assert.equal(event.countdown_message_id, "countdown-1");
+      assert.equal(event.announcement_claimed_at, null);
+      assert.equal(event.countdown_content, null);
+      assert.deepEqual(db.listMovies(1).map((movie) => movie.title), ["Arrival"]);
+      assert.equal(db.getResults(1)[0].votes, 1);
+      assert.equal(db.createNight({
+        title: "New event",
+        guildId: "guild-1",
+        channelId: "channel-1",
+        startsAt: 4000,
+        voteDeadline: 3000,
+        createdBy: "admin-1",
+        createdAt: 1000,
+      }).title, "New event");
+    } finally {
+      db.close();
+    }
+
+    const reopenedDb = createDatabase(databasePath);
+    try {
+      assert.equal(reopenedDb.getNight(1).title, "Existing event");
+      assert.equal(reopenedDb.getResults(1)[0].votes, 1);
+    } finally {
+      reopenedDb.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });

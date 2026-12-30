@@ -38,7 +38,10 @@ const command = new SlashCommandBuilder()
   .addSubcommand((subcommand) =>
     subcommand
       .setName("list")
-      .setDescription("List scheduled movie nights and their event IDs."),
+      .setDescription("List scheduled movie nights and their event IDs.")
+      .addIntegerOption((option) =>
+        option.setName("page").setDescription("Page number to view").setMinValue(1),
+      ),
   )
   .addSubcommand((subcommand) =>
     subcommand
@@ -46,6 +49,9 @@ const command = new SlashCommandBuilder()
       .setDescription("Show the movies and voting status for a movie night.")
       .addIntegerOption((option) =>
         option.setName("event_id").setDescription("Movie-night event ID").setRequired(true).setMinValue(1),
+      )
+      .addIntegerOption((option) =>
+        option.setName("page").setDescription("Page number to view").setMinValue(1),
       ),
   )
   .addSubcommand((subcommand) =>

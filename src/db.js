@@ -1,5 +1,7 @@
 const Database = require("better-sqlite3");
 
+const ANNOUNCEMENT_LEASE_MS = 5 * 60 * 1000;
+
 function createDatabase(databasePath) {
   const db = new Database(databasePath);
   db.pragma("foreign_keys = ON");
@@ -15,6 +17,9 @@ function createDatabase(databasePath) {
       voting_open INTEGER NOT NULL DEFAULT 0,
       countdown_message_id TEXT,
       announced_at INTEGER,
+      announcement_claimed_at INTEGER,
+      announcement_claim_token TEXT,
+      countdown_content TEXT,
       created_by TEXT NOT NULL,
       created_at INTEGER NOT NULL
     );
@@ -34,6 +39,20 @@ function createDatabase(databasePath) {
     );
   `);
 
+  const movieNightColumns = new Set(
+    db.pragma("table_info(movie_nights)").map((column) => column.name),
+  );
+  const migrations = [
+    ["announcement_claimed_at", "INTEGER"],
+    ["announcement_claim_token", "TEXT"],
+    ["countdown_content", "TEXT"],
+  ];
+  for (const [column, type] of migrations) {
+    if (!movieNightColumns.has(column)) {
+      db.exec(`ALTER TABLE movie_nights ADD COLUMN ${column} ${type}`);
+    }
+  }
+
   const statements = {
     createNight: db.prepare(`
       INSERT INTO movie_nights
@@ -45,8 +64,36 @@ function createDatabase(databasePath) {
     deleteNight: db.prepare("DELETE FROM movie_nights WHERE id = ?"),
     listNights: db.prepare("SELECT * FROM movie_nights ORDER BY starts_at"),
     setCountdownMessage: db.prepare(
-      "UPDATE movie_nights SET countdown_message_id = ? WHERE id = ?",
+      "UPDATE movie_nights SET countdown_message_id = ?, countdown_content = ? WHERE id = ?",
     ),
+    setCountdownContent: db.prepare(
+      "UPDATE movie_nights SET countdown_content = ? WHERE id = ?",
+    ),
+    clearCountdownMessage: db.prepare(`
+      UPDATE movie_nights SET countdown_message_id = NULL, countdown_content = NULL
+      WHERE countdown_message_id = ?
+    `),
+    claimAnnouncement: db.prepare(`
+      UPDATE movie_nights
+      SET announcement_claimed_at = @now, announcement_claim_token = @token
+      WHERE id = @id AND announced_at IS NULL
+        AND (announcement_claimed_at IS NULL OR announcement_claimed_at <= @expiredAt)
+    `),
+    renewAnnouncementClaim: db.prepare(`
+      UPDATE movie_nights SET announcement_claimed_at = ?
+      WHERE id = ? AND announcement_claim_token = ? AND announced_at IS NULL
+    `),
+    completeAnnouncement: db.prepare(`
+      UPDATE movie_nights
+      SET announced_at = @now, voting_open = 0,
+          announcement_claimed_at = NULL, announcement_claim_token = NULL
+      WHERE id = @id AND announcement_claim_token = @token AND announced_at IS NULL
+    `),
+    releaseAnnouncementClaim: db.prepare(`
+      UPDATE movie_nights
+      SET announcement_claimed_at = NULL, announcement_claim_token = NULL
+      WHERE id = ? AND announcement_claim_token = ? AND announced_at IS NULL
+    `),
     addMovie: db.prepare("INSERT INTO movies (night_id, title) VALUES (?, ?)"),
     getMovie: db.prepare("SELECT * FROM movies WHERE id = ? AND night_id = ?"),
     listMovies: db.prepare("SELECT * FROM movies WHERE night_id = ? ORDER BY id"),
@@ -69,9 +116,6 @@ function createDatabase(databasePath) {
       GROUP BY movies.id
       ORDER BY votes DESC, movies.id
     `),
-    markAnnounced: db.prepare(
-      "UPDATE movie_nights SET announced_at = ? WHERE id = ? AND announced_at IS NULL",
-    ),
   };
 
   return {
@@ -83,8 +127,12 @@ function createDatabase(databasePath) {
     getNight: (id) => statements.getNight.get(id),
     deleteNight: (id) => statements.deleteNight.run(id),
     listNights: () => statements.listNights.all(),
-    setCountdownMessage: (messageId, id) =>
-      statements.setCountdownMessage.run(messageId, id),
+    setCountdownMessage: (messageId, content, id) =>
+      statements.setCountdownMessage.run(messageId, content, id),
+    setCountdownContent: (id, content) =>
+      statements.setCountdownContent.run(content, id),
+    clearCountdownMessage: (messageId) =>
+      statements.clearCountdownMessage.run(messageId).changes,
     addMovie: (nightId, title) => {
       try {
         const result = statements.addMovie.run(nightId, title);
@@ -107,9 +155,23 @@ function createDatabase(databasePath) {
       statements.castVote.run(nightId, userId, movieId),
     getVote: (nightId, userId) => statements.getVote.get(nightId, userId),
     getResults: (nightId) => statements.getResults.all(nightId),
-    markAnnounced: (nightId, now = Date.now()) =>
-      statements.markAnnounced.run(now, nightId).changes === 1,
+    claimAnnouncement: (nightId, token, now = Date.now()) =>
+      statements.claimAnnouncement.run({
+        id: nightId,
+        token,
+        now,
+        expiredAt: now - ANNOUNCEMENT_LEASE_MS,
+      }).changes === 1,
+    renewAnnouncementClaim: (nightId, token, now = Date.now()) =>
+      statements.renewAnnouncementClaim.run(now, nightId, token).changes === 1,
+    completeAnnouncement: (nightId, token, now = Date.now()) =>
+      statements.completeAnnouncement.run({ id: nightId, token, now }).changes === 1,
+    releaseAnnouncementClaim: (nightId, token) =>
+      statements.releaseAnnouncementClaim.run(nightId, token).changes === 1,
+    isAnnouncementInProgress: (night, now = Date.now()) =>
+      night.announcement_claimed_at != null
+      && night.announcement_claimed_at > now - ANNOUNCEMENT_LEASE_MS,
   };
 }
 
-module.exports = { createDatabase };
+module.exports = { ANNOUNCEMENT_LEASE_MS, createDatabase };
