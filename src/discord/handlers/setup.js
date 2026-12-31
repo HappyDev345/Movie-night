@@ -2,21 +2,31 @@
 const { ChannelType, InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } = require('discord.js');
 const { UserError } = require('../../core/errors');
 const { createForm } = require('./organiser');
-const { help } = require('../views/member');
 const { isOrganiser } = require('../permissions');
 
-const command = new SlashCommandBuilder()
+// Discord can't have a bare command and subcommands under one name, hence two commands.
+const scheduleCommand = new SlashCommandBuilder()
   .setName('movie-night')
-  .setDescription('Movie Night')
+  .setDescription('Schedule a movie night. Everything else is automatic.')
+  .setContexts(InteractionContextType.Guild);
+
+const setupCommand = new SlashCommandBuilder()
+  .setName('movie-night-setup')
+  .setDescription('Configure Movie Night (Manage Server).')
   .setContexts(InteractionContextType.Guild)
-  .addSubcommand((s) => s.setName('setup').setDescription('Set up or configure the event card (Manage Server).')
-    .addChannelOption((o) => o.setName('channel').setDescription('Where the card lives (default: here)')
-      .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
-    .addStringOption((o) => o.setName('timezone').setDescription('e.g. Australia/Sydney').setAutocomplete(true))
-    .addRoleOption((o) => o.setName('organiser_role')
-      .setDescription('Optional extra role allowed to organise (@everyone clears it)')))
-  .addSubcommand((s) => s.setName('create').setDescription('Create the next movie night (organisers).'))
-  .addSubcommand((s) => s.setName('help').setDescription('How Movie Night works.'));
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+  .addChannelOption((o) => o.setName('channel').setDescription('Announcement channel (default: here)')
+    .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+  .addChannelOption((o) => o.setName('voice_channel').setDescription('Voice channel for the Discord event')
+    .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice))
+  .addStringOption((o) => o.setName('timezone').setDescription('e.g. Australia/Sydney').setAutocomplete(true))
+  .addIntegerOption((o) => o.setName('duration').setDescription('Event length in minutes (default 150)').setMinValue(30).setMaxValue(720))
+  .addStringOption((o) => o.setName('reminders').setDescription('Before the start, e.g. 24h, 1h, 10m (or none)').setMaxLength(60))
+  .addIntegerOption((o) => o.setName('suggestion_limit').setDescription('Suggestions per member (default 3)').setMinValue(1).setMaxValue(10))
+  .addBooleanOption((o) => o.setName('statuses').setDescription('Rotate the bot’s status messages (default on)'))
+  .addRoleOption((o) => o.setName('organiser_role').setDescription('Extra role allowed to organise (@everyone clears it)'));
+
+const commands = [scheduleCommand, setupCommand];
 
 const NEEDED = {
   ViewChannel: 'View Channel',
@@ -24,51 +34,75 @@ const NEEDED = {
   EmbedLinks: 'Embed Links',
   ReadMessageHistory: 'Read Message History',
 };
+const VOICE_NEEDED = { ViewChannel: 'View Channel', Connect: 'Connect', CreateEvents: 'Create Events', ManageEvents: 'Manage Events' };
 
-async function run(interaction, { store, publisher, config }) {
-  const subcommand = interaction.options.getSubcommand();
-  if (subcommand === 'help') {
-    await interaction.reply({ ...help(), flags: MessageFlags.Ephemeral });
-    return;
-  }
-  if (subcommand === 'create') {
-    const settings = store.guild(interaction.guildId);
-    if (!settings) throw new UserError('Run `/movie-night setup` first.');
-    if (!isOrganiser(interaction, settings)) throw new UserError('Only organisers can create a movie night.');
-    const active = store.activeEvent(interaction.guildId);
-    if (active && active.status !== 'announced') {
-      throw new UserError(`“${active.name}” is still active. Announce or cancel it first.`);
-    }
-    await interaction.showModal(createForm({ store, guildId: interaction.guildId, userId: interaction.user.id }));
-    return;
-  }
+function requirePermissions(channel, me, needed) {
+  const have = channel.permissionsFor(me);
+  const missing = Object.entries(needed).filter(([flag]) => !have?.has(PermissionFlagsBits[flag])).map(([, name]) => name);
+  if (missing.length) throw new UserError(`I need these permissions in <#${channel.id}>: ${missing.join(', ')}.`);
+}
+
+/** `/movie-night`: straight to the date and time form. */
+async function schedule(interaction, { store }) {
+  const { guildId } = interaction;
+  const settings = store.guild(guildId);
+  if (!settings) throw new UserError('Run `/movie-night-setup` first.');
+  if (!isOrganiser(interaction, settings)) throw new UserError('Only organisers can schedule a movie night.');
+  const active = store.activeEvent(guildId);
+  if (active) throw new UserError('A movie night is already active. Use **Admin Controls** on the card to change or cancel it.');
+  await interaction.showModal(createForm({ store, guildId, userId: interaction.user.id }));
+}
+
+async function setup(interaction, { store, publisher, automate, config }) {
   if (!interaction.guildId || !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
     throw new UserError('You need the Manage Server permission to set this up.');
   }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const { guildId } = interaction;
+  const { guildId, options } = interaction;
   const existing = store.guild(guildId);
-  const chosen = interaction.options.getChannel('channel');
-  const channelId = chosen?.id ?? existing?.channel_id ?? interaction.channelId;
+  const channelId = options.getChannel('channel')?.id ?? existing?.channel_id ?? interaction.channelId;
   const channel = await interaction.client.channels.fetch(channelId).catch(() => null);
   if (!channel || ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) {
-    throw new UserError('Choose a normal text channel for the event card.');
+    throw new UserError('Choose a normal text channel for announcements.');
   }
-  const permissions = channel.permissionsFor(interaction.guild.members.me ?? await interaction.guild.members.fetchMe());
-  const missing = Object.entries(NEEDED).filter(([flag]) => !permissions?.has(PermissionFlagsBits[flag])).map(([, name]) => name);
-  if (missing.length) throw new UserError(`I need these permissions in <#${channelId}>: ${missing.join(', ')}.`);
+  const voiceId = options.getChannel('voice_channel')?.id ?? existing?.voice_channel_id;
+  if (!voiceId) throw new UserError('Choose a `voice_channel` for the Discord event.');
+  const voice = await interaction.client.channels.fetch(voiceId).catch(() => null);
+  if (!voice || ![ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(voice.type)) {
+    throw new UserError('Choose a voice or stage channel for `voice_channel`.');
+  }
+  const me = interaction.guild.members.me ?? await interaction.guild.members.fetchMe();
+  requirePermissions(channel, me, NEEDED);
+  requirePermissions(voice, me, VOICE_NEEDED);
 
-  const role = interaction.options.getRole('organiser_role');
+  const role = options.getRole('organiser_role');
   const settings = store.configureGuild(guildId, {
     channelId,
-    timezone: interaction.options.getString('timezone') ?? existing?.timezone ?? config.defaultTimezone,
-    organiserRoleId: role ? (role.id === guildId ? null : role.id) : existing?.organiser_role_id,
+    voiceChannelId: voiceId,
+    timezone: options.getString('timezone') ?? existing?.timezone ?? config.defaultTimezone,
+    durationMin: options.getInteger('duration'),
+    reminders: options.getString('reminders'),
+    suggestionLimit: options.getInteger('suggestion_limit'),
+    statuses: options.getBoolean('statuses'),
+    organiserRoleId: role ? (role.id === guildId ? null : role.id) : undefined,
   });
+  await automate(guildId);
   await publisher.flush(guildId);
   const row = store.db.prepare('SELECT * FROM messages WHERE key = ?').get(`dashboard:${guildId}`);
   if (row.last_error) throw new UserError(`Settings saved, but posting failed: ${row.last_error}. I’ll keep retrying.`);
-  await interaction.editReply(`✅ Event card ${existing ? 'updated' : 'created'}: https://discord.com/channels/${guildId}/${row.channel_id}/${row.message_id}\n`
-    + `Timezone: **${settings.timezone}**. Next: \`/movie-night create\`.`);
+  const reminders = JSON.parse(`[${settings.reminders}]`)
+    .map((m) => (m % 1440 === 0 ? `${m / 1440}d` : m % 60 === 0 ? `${m / 60}h` : `${m}m`)).join(', ') || 'none';
+  await interaction.editReply([
+    `✅ **Saved.** Card: https://discord.com/channels/${guildId}/${row.channel_id}/${row.message_id}`,
+    `Voice: <#${settings.voice_channel_id}> · Timezone: ${settings.timezone} · Length: ${settings.duration_min} min`,
+    `Reminders: ${reminders} · Suggestions each: ${settings.suggestion_limit} · Statuses: ${settings.statuses ? 'on' : 'off'}`,
+    'Now just run `/movie-night`.',
+  ].join('\n'));
+}
+
+async function run(interaction, context) {
+  if (interaction.commandName === 'movie-night') await schedule(interaction, context);
+  else if (interaction.commandName === 'movie-night-setup') await setup(interaction, context);
 }
 
 const zones = ['UTC', ...Intl.supportedValuesOf('timeZone')];
@@ -78,4 +112,4 @@ async function autocomplete(interaction) {
     .map((z) => ({ name: z, value: z })));
 }
 
-module.exports = { command, run, autocomplete };
+module.exports = { commands, run, autocomplete };

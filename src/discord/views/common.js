@@ -5,13 +5,13 @@ const {
 const { id } = require('../ids');
 
 const STATUS = {
-  draft: { icon: '⏸️', label: 'Suggestions closed', color: 0x99aab5 },
-  suggestions: { icon: '💡', label: 'Suggestions open', color: 0x3498db },
-  voting: { icon: '🟢', label: 'Voting open', color: 0x57f287 },
-  closed: { icon: '🔒', label: 'Voting closed', color: 0xe67e22 },
-  announced: { icon: '🏆', label: 'Results announced', color: 0xf1c40f },
+  scheduled: { icon: '⏳', label: 'Getting ready', color: 0x99aab5 },
+  collecting_suggestions: { icon: '💡', label: 'Suggestions open', color: 0x3498db },
+  voting: { icon: '🗳️', label: 'Voting open', color: 0x57f287 },
+  runoff: { icon: '⚔️', label: 'Tie-breaker', color: 0xe67e22 },
+  winner_announced: { icon: '🏆', label: 'Winner announced', color: 0xf1c40f },
+  completed: { icon: '✅', label: 'Completed', color: 0x747f8d },
   cancelled: { icon: '🚫', label: 'Cancelled', color: 0x747f8d },
-  archived: { icon: '✅', label: 'Completed', color: 0x747f8d },
 };
 const BRAND = 0x7b4dff;
 

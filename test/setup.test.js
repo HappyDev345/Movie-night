@@ -2,13 +2,13 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { PermissionsBitField } = require('discord.js');
-const { command } = require('../src/discord/handlers/setup');
-const { setup, GUILD } = require('./helpers');
+const { commands } = require('../src/discord/handlers/setup');
+const { setup } = require('./helpers');
 
-async function run(t, sub, { admin = true, options = {}, replies = [], modals = [] } = {}) {
+async function run(t, name, { admin = true, options = {}, replies = [], modals = [] } = {}) {
   await t.handle({
-    commandName: 'movie-night',
-    guildId: GUILD,
+    commandName: name,
+    guildId: '111111111111111111',
     channelId: 'channel-1',
     client: t.discord.client,
     guild: { members: { me: {} } },
@@ -16,10 +16,11 @@ async function run(t, sub, { admin = true, options = {}, replies = [], modals = 
     user: { id: 'admin' },
     member: { roles: [] },
     options: {
-      getSubcommand: () => sub,
-      getChannel: () => null,
+      getChannel: (key) => (options[key] ? { id: options[key] } : null),
       getRole: () => null,
-      getString: (name) => options[name] ?? null,
+      getString: (key) => options[key] ?? null,
+      getInteger: (key) => options[key] ?? null,
+      getBoolean: (key) => options[key] ?? null,
     },
     isChatInputCommand: () => true,
     isAutocomplete: () => false,
@@ -31,32 +32,35 @@ async function run(t, sub, { admin = true, options = {}, replies = [], modals = 
   });
   return replies.join('\n');
 }
-const runSetup = (t, options) => run(t, 'setup', options);
+const runSetup = (t, options = {}, extra = {}) => run(t, 'movie-night-setup', { options: { voice_channel: 'voice-1', ...options }, ...extra });
 
-test('setup creates one dashboard, then updates it', async () => {
+test('setup saves the settings and posts one card', async () => {
   const t = setup({ configure: false });
-  assert.match(await runSetup(t), /Event card created/);
-  assert.match(await runSetup(t), /Event card updated/);
+  assert.match(await runSetup(t, { duration: 180, reminders: '2h, 30m' }), /Reminders: 2h, 30m/);
+  await runSetup(t);
   assert.equal(t.channel.all().length, 1);
-  assert.doesNotThrow(() => command.toJSON());
+  const settings = t.store.guild('111111111111111111');
+  assert.deepEqual([settings.duration_min, settings.reminders, settings.voice_channel_id], [180, '120,30', 'voice-1']);
+  for (const command of commands) assert.doesNotThrow(() => command.toJSON());
 });
 
-test('setup refuses members, bad timezones and missing permissions', async () => {
+test('setup refuses members, bad values and missing permissions', async () => {
   const t = setup({ configure: false });
-  assert.match(await runSetup(t, { admin: false }), /Manage Server/);
-  assert.match(await runSetup(t, { options: { timezone: 'Mars/Base' } }), /not a timezone/);
+  assert.match(await runSetup(t, {}, { admin: false }), /Manage Server/);
+  assert.match(await run(t, 'movie-night-setup'), /voice_channel/);
+  assert.match(await runSetup(t, { timezone: 'Mars/Base' }), /not a timezone/);
   t.discord.control.permissions = new PermissionsBitField(0n);
   assert.match(await runSetup(t), /Send Messages/);
   assert.equal(t.channel.all().length, 0);
 });
 
-test('create opens a form for organisers only, one active night at a time; help is open to all', async () => {
+test('/movie-night opens the form for organisers, one night at a time', async () => {
   const t = setup();
   const modals = [];
-  await run(t, 'create', { modals });
+  await run(t, 'movie-night', { modals });
   assert.equal(modals[0].custom_id, 'mn:savecreate');
-  assert.match(await run(t, 'create', { admin: false }), /Only organisers/);
-  t.night();
-  assert.match(await run(t, 'create'), /still active/);
-  assert.match(await run(t, 'help', { admin: false }), /How Movie Night works/);
+  assert.equal(modals[0].components.length, 2, 'only date and time');
+  assert.match(await run(t, 'movie-night', { admin: false }), /Only organisers/);
+  await t.night();
+  assert.match(await run(t, 'movie-night'), /already active/);
 });

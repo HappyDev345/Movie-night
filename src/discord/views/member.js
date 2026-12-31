@@ -1,103 +1,138 @@
 'use strict';
+const { existsSync } = require('node:fs');
+const path = require('node:path');
 const {
-  STATUS, ButtonStyle, time, safe, cut, plural, movieText, fitLines, embed, button, rows, page, pager, select, view,
+  STATUS, BRAND, ButtonStyle, time, safe, cut, plural, movieText, fitLines, embed, button, rows, page, pager, select, view,
 } = require('./common');
+const { ACTIVE, SUGGESTING } = require('../../core/store');
+const { ATTRIBUTION } = require('../../tmdb');
 
-const hasResults = (event) => ['voting', 'closed', 'announced'].includes(event.status)
-  || (event.status === 'archived' && !event.cancelled);
-const statusOf = (event) => STATUS[event.status === 'archived' && event.cancelled ? 'cancelled' : event.status];
-const isFinal = (event) => event.status !== 'voting';
+const SOURCE = { tmdb: '🎲 TMDB pick', member: '🙋 Member pick', organiser: '🎛️ Organiser pick' };
+const sourceOf = (m) => (m.suggested_by ? `🙋 <@${m.suggested_by}>` : SOURCE[m.source]);
+const stars = (m) => (m.rating ? ` · ⭐ ${m.rating}` : '');
+const eventUrl = (event) => `https://discord.com/events/${event.guild_id}/${event.discord_event_id}`;
+const footer = (marker) => ({ text: `Movie Night · ${marker}` });
+const bar = (percent) => '▰'.repeat(Math.round(percent / 10)).padEnd(10, '▱');
+const barLine = (m) => `${movieText(m, { links: false })}\n\`${bar(m.percent)}\` ${m.percent}% · ${plural(m.votes, 'vote')}`;
+const isVoting = (event) => event.status === 'voting' || event.status === 'runoff';
+const hasTotals = (store, event) => isVoting(event) || ['winner_announced', 'completed'].includes(event.status);
+const winnerOf = (store, event) => store.movies(event.id).find((m) => m.id === event.winner_movie_id);
 
+/** Status line, date and whatever deadline comes next. */
 function eventSummary(store, event) {
-  const status = statusOf(event);
+  const status = STATUS[event.status];
   const lines = [`${status.icon} **${status.label}**`, `📅 ${time(event.starts_at)} (${time(event.starts_at, 'R')})`];
-  if (['draft', 'suggestions', 'voting'].includes(event.status)) {
-    lines.push(`🗳️ Voting closes ${time(event.closes_at, 'f')} (${time(event.closes_at, 'R')})`);
+  if (SUGGESTING.includes(event.status)) {
+    lines.push(`🗳️ Voting opens ${time(event.opens_at, 'f')} (${time(event.opens_at, 'R')})`);
+  } else if (event.status === 'voting') {
+    lines.push('🔒 Suggestions closed', `⏰ Voting closes ${time(event.closes_at, 'f')} (${time(event.closes_at, 'R')})`);
+  } else if (event.status === 'runoff') {
+    lines.push(`⏰ Tie-breaker closes ${time(event.runoff_ends_at, 'R')}`);
   }
-  if (hasResults(event)) lines.push(`👥 ${plural(store.voterCount(event.id), 'participant')}`);
+  if (isVoting(event)) lines.push(`👥 ${plural(store.results(event.id, store.roundOf(event)).total, 'participant')}`);
   return lines;
 }
 
-const bar = (percent) => '▰'.repeat(Math.round(percent / 10)).padEnd(10, '▱');
-const barLine = (m, title = movieText(m, { links: false })) => `${title}\n\`${bar(m.percent)}\` ${m.percent}% · ${plural(m.votes, 'vote')}`;
-
-/** Who is ahead while voting is open, or who won once it has closed. */
-function headline(event, { total, winners }) {
-  const final = isFinal(event);
-  if (!total) return final ? '🤷 **No votes were cast**, so there’s no winner.' : '*No votes yet.*';
-  if (winners.length === 1) return `${final ? '🏆 Winner:' : '📈 Leading:'} ${movieText(winners[0])}`;
-  const names = fitLines(winners.map((w) => `• ${movieText(w, { links: false })}`), 700);
-  return `🤝 **${final ? `It’s a ${winners.length}-way tie!` : `${winners.length}-way tie for the lead`}**\n${names}`;
+function actions(store, event) {
+  return [
+    SUGGESTING.includes(event.status) && button('suggest', [event.id], 'Suggest a Movie', { style: ButtonStyle.Primary, emoji: '💡' }),
+    isVoting(event) && button('vote', [event.id], 'Vote', { style: ButtonStyle.Success, emoji: '🗳️' }),
+    hasTotals(store, event) && button('results', [event.id, 0], isVoting(event) ? 'All results' : 'Final results', { emoji: '📊' }),
+    event.status !== 'cancelled' && button('view', [event.id, 0], 'Movie details', { emoji: '🎞️' }),
+  ];
 }
 
-function actions(event) {
+function winnerText(store, event, winner) {
+  const results = store.results(event.id, store.roundOf(event));
+  const votes = results.rows.find((r) => r.id === winner.id)?.votes ?? 0;
+  const how = { runoff: 'Won the tie-breaker.', random: 'Picked at random from a tie.', only: 'The only movie suggested.' };
   return [
-    event.status === 'voting' && button('vote', [event.id], 'Vote', { style: ButtonStyle.Success, emoji: '🗳️' }),
-    event.status === 'suggestions' && button('suggest', [event.id], 'Suggest a movie', { style: ButtonStyle.Primary, emoji: '💡' }),
-    hasResults(event) && button('results', [event.id, 0], event.status === 'voting' ? 'All results' : 'Results', { emoji: '📊' }),
-  ];
+    `🏆 ${movieText(winner)}${stars(winner)}`,
+    `🗳️ ${plural(votes, 'vote')} of ${results.total}. ${how[event.decided_by] ?? ''}`,
+    ...(winner.overview ? [safe(cut(winner.overview, 300))] : []),
+  ].join('\n');
 }
 
 /** The one persistent card, showing the current movie night. */
 function card(store, guildId, marker) {
   const event = store.currentEvent(guildId);
-  const footer = { text: `Movie Night · ${marker}` };
   const general = [
     button('past', [0], 'Past nights', { emoji: '📦' }),
     button('help', [], 'How it works', { emoji: '❔' }),
-    button('panel', [], 'Admin Controls', { emoji: '🎛️', style: ButtonStyle.Primary }),
+    button('panel', [], 'Admin Controls', { emoji: '🎛️' }),
   ];
   if (!event) {
-    return view(embed('🍿 Movie Night', 'No movie night planned right now. Check back soon!').setFooter(footer), rows(general));
+    return view(embed('🍿 Movie Night', 'No movie night is planned. Organisers can start one with `/movie-night`.')
+      .setFooter(footer(marker)), rows(general));
   }
-  const lines = eventSummary(store, event);
-  if (event.description) lines.push('', safe(event.description));
   const movies = store.movies(event.id);
-  if (hasResults(event)) {
-    const results = store.results(event.id);
-    lines.push('', headline(event, results), '', fitLines(results.rows.slice(0, 8).map((r) => barLine(r)), 2000));
-    if (movies.length > 8) lines.push(`*…and ${movies.length - 8} more in All results*`);
-  } else if (['draft', 'suggestions'].includes(event.status)) {
-    lines.push('', `**On the list (${movies.length})**`, movies.length
-      ? fitLines(movies.slice(0, 15).map((m) => `• ${movieText(m, { links: false })}`), 2000)
-      : '*Nothing yet. Be the first to suggest something!*');
-    if (movies.length > 15) lines.push(`*…and ${movies.length - 15} more in Movie list*`);
-  }
-  const built = embed(`🎬 ${safe(event.name)}`, lines.join('\n'), statusOf(event).color).setFooter(footer);
-  const cancelled = statusOf(event) === STATUS.cancelled;
-  return view(built, rows(
-    cancelled ? [] : [...actions(event), movies.length > 0 && button('view', [event.id, 0], 'Movie list', { emoji: 'ℹ️' })],
-    general,
-  ));
+  const lines = eventSummary(store, event);
+  let poster = null;
+
+  if (SUGGESTING.includes(event.status)) {
+    lines.push('', `**Suggestions (${movies.length})**`);
+    lines.push(movies.length
+      ? fitLines(movies.slice(0, 12).map((m) => `• ${movieText(m, { links: false })} · ${sourceOf(m)}`), 1800)
+      : event.status === 'scheduled' ? '*Finding a few movies…*' : '*Nothing yet. Be the first!*');
+    if (movies.length > 12) lines.push(`*…and ${movies.length - 12} more in Movie details*`);
+    if (event.note) lines.push('', `⚠️ ${event.note}`);
+    if (event.opens_at <= store.now() && movies.length < 2) lines.push('', '⚠️ Voting starts once there are at least 2 movies.');
+  } else if (isVoting(event)) {
+    const results = store.results(event.id, store.roundOf(event));
+    if (event.status === 'runoff') lines.push('', '**⚔️ It was a tie! Vote again between these:**');
+    lines.push('', fitLines(results.rows.slice(0, 8).map(barLine), 2000));
+    if (results.rows.length > 8) lines.push(`*…and ${results.rows.length - 8} more in All results*`);
+    poster = results.total ? results.rows[0].poster_url : null;
+  } else if (event.status !== 'cancelled') {
+    const winner = winnerOf(store, event);
+    if (winner) {
+      const results = store.results(event.id, store.roundOf(event));
+      lines.push('', winnerText(store, event, winner), '', fitLines(results.rows.slice(0, 5).map(barLine), 1200));
+      poster = winner.poster_url;
+    }
+  } else if (event.note) lines.push('', event.note);
+  if (event.discord_event_id && event.status !== 'cancelled') lines.push('', `[Open the Discord event](${eventUrl(event)})`);
+
+  const built = embed(`🎬 ${safe(event.name)}`, lines.join('\n'), STATUS[event.status].color).setFooter(footer(marker));
+  if (poster) built.setThumbnail(poster);
+  return view(built, rows(actions(store, event), general));
 }
 
-function details(store, event, userId, index) {
-  const lines = eventSummary(store, event);
-  if (event.description) lines.push('', safe(event.description));
-  const list = page(store.movies(event.id), index, 10);
-  if (list.items.length) lines.push('', '**Movies**', fitLines(list.items.map((m) => `• ${movieText(m)}`), 2800));
-  const mine = store.myVote(event.id, userId);
-  if (mine) lines.push('', `✅ You voted for ${movieText(store.movie(event.id, mine), { links: false })}`);
-  return view(
-    embed(`🎬 ${safe(event.name)}`, lines.join('\n'), statusOf(event).color),
-    rows(actions(event), pager('view', [event.id], list)),
-  );
+/** Posters and descriptions, a few per page. */
+function details(store, event, userId, index, notice) {
+  const list = page(store.movies(event.id), index, 5);
+  const mine = userId && store.myVote(event, userId);
+  const header = embed(`🎞️ ${safe(event.name)}`, [
+    ...eventSummary(store, event),
+    ...(mine ? [`✅ You voted for ${movieText(store.movie(event.id, mine), { links: false })}`] : []),
+    ...(list.items.length ? [] : ['', 'No movies yet.']),
+  ].join('\n'), STATUS[event.status].color);
+  const cards = list.items.map((m) => {
+    const built = embed(cut(`${m.title}${m.year ? ` (${m.year})` : ''}`, 250),
+      [`${sourceOf(m)}${stars(m)}`, m.overview ? safe(cut(m.overview, 220)) : '', m.link ? `[More info](${m.link.replace(/\)/g, '%29').replace(/\(/g, '%28')})` : '']
+        .filter(Boolean).join('\n'), BRAND);
+    if (m.poster_url) built.setThumbnail(m.poster_url);
+    return built;
+  });
+  const response = view([header, ...cards], rows(actions(store, event).slice(0, 3), pager('view', [event.id], list)));
+  if (notice) response.content = notice;
+  return response;
 }
 
 function ballot(store, event, userId, index, notice) {
-  const results = store.results(event.id);
-  const movies = [...results.rows].sort((a, b) => a.id - b.id); // stable order, so pages don't shuffle
-  const mine = store.myVote(event.id, userId);
+  const results = store.results(event.id, event.status === 'runoff' ? 'runoff' : 'main');
+  const movies = [...results.rows].sort((a, b) => a.id - b.id); // stable, so pages don't shuffle
+  const mine = store.myVote(event, userId);
   const list = page(movies, index, 25);
   const chosen = movies.find((m) => m.id === mine);
   const lines = [
     notice ?? (chosen ? `Your current vote: ${movieText(chosen, { links: false })}` : 'Pick one from the menu below.'),
-    `You can change it until ${time(event.closes_at, 'f')}.`,
+    `You can change it until ${time(event.status === 'runoff' ? event.runoff_ends_at : event.closes_at, 'f')}.`,
     '',
     fitLines(list.items.map((m) => `• ${movieText(m)} · ${m.percent}% (${m.votes})`), 3000),
   ];
   return view(
-    embed(`🗳️ ${safe(event.name)}`, lines.join('\n'), STATUS.voting.color),
+    embed(event.status === 'runoff' ? '⚔️ Tie-breaker vote' : `🗳️ ${safe(event.name)}`, lines.join('\n'), STATUS[event.status].color),
     [
       select('cast', [event.id, list.current], chosen ? 'Change your vote…' : 'Choose a movie…',
         list.items.map((m) => ({ label: `${m.title}${m.year ? ` (${m.year})` : ''}`, value: m.id, default: m.id === mine }))),
@@ -106,49 +141,109 @@ function ballot(store, event, userId, index, notice) {
   );
 }
 
-function resultEmbed(store, event, title, index = 0) {
-  const results = store.results(event.id);
-  const list = page(results.rows, index, 10);
-  const body = [
-    headline(event, results), '',
-    fitLines(list.items.map((r) => barLine(r)), 2600), '',
-    `👥 ${plural(results.total, 'participant')} · 📅 ${time(event.starts_at)}`,
-  ];
-  return { built: embed(`${title}: ${safe(event.name)}`, body.join('\n'), STATUS.announced.color), list };
-}
-
-/** The public announcement. */
-function resultMessage(store, event, marker) {
-  const { built, list } = resultEmbed(store, event, '🎉 Movie night results');
-  built.setFooter({ text: `Movie Night · ${marker}` });
-  return view(built, list.count > 1 ? rows([button('results', [event.id, 0], 'All results', { emoji: '📋' })]) : []);
-}
-
-function resultDetails(store, event, index) {
-  const { built, list } = resultEmbed(store, event, isFinal(event) ? '📊 Final results' : '📊 Live results', index);
-  return view(built, rows(pager('results', [event.id], list)));
-}
-
-function past(store, guildId, index) {
-  const list = page(store.pastEvents(guildId), index, 25);
+function results(store, event, index) {
+  const data = store.results(event.id, store.roundOf(event));
+  const list = page(data.rows, index, 10);
+  const title = `${data.round === 'runoff' ? '⚔️ Tie-breaker' : '📊'} ${isVoting(event) ? 'live' : 'final'} results`;
   return view(
-    embed('📦 Past movie nights', list.items.length ? 'Pick one to see it.' : 'Nothing here yet.'),
+    embed(title, [fitLines(list.items.map(barLine), 3000), '', `👥 ${plural(data.total, 'participant')}`].join('\n'), STATUS[event.status].color),
+    rows(pager('results', [event.id], list)),
+  );
+}
+
+/** Search matches for a suggestion, with the option to keep what was typed. */
+function matches(event, found, typed) {
+  return view(
+    embed('🔎 Which one did you mean?', found.map((m, i) => `**${i + 1}.** ${movieText(m)}${stars(m)}`).join('\n')),
+    [select('pick', [event.id], 'Choose the movie…', [
+      ...found.map((m, i) => ({ label: `${i + 1}. ${m.title}${m.year ? ` (${m.year})` : ''}`, value: m.tmdbId, description: m.overview })),
+      { label: 'None of these: add what I typed', value: 'typed', description: typed },
+    ])],
+  );
+}
+
+// ---- one-off channel posts ----
+function announcement(store, event, marker) {
+  const winner = winnerOf(store, event);
+  if (!winner) return null;
+  const built = embed('🍿 We have a winner!', [
+    winnerText(store, event, winner), '', `📅 ${time(event.starts_at)} (${time(event.starts_at, 'R')})`,
+  ].join('\n'), STATUS.winner_announced.color).setFooter(footer(marker));
+  if (winner.poster_url) built.setImage(winner.poster_url);
+  return view(built);
+}
+
+function votingNotice(store, event, marker) {
+  return view(embed('🗳️ Voting is open!', [
+    `Suggestions are closed. Pick from **${plural(store.movies(event.id).length, 'movie')}** before ${time(event.closes_at, 'f')}.`,
+    `📅 Movie night ${time(event.starts_at, 'R')}`,
+  ].join('\n'), STATUS.voting.color).setFooter(footer(marker)),
+  rows([button('vote', [event.id], 'Vote', { style: ButtonStyle.Success, emoji: '🗳️' })]));
+}
+
+function runoffNotice(store, event, marker) {
+  const tied = store.results(event.id, 'runoff').rows;
+  return view(embed('⚔️ It’s a tie!', [
+    fitLines(tied.map((m) => `• ${movieText(m, { links: false })}`), 2000),
+    '', `A tie-breaker vote is open and closes ${time(event.runoff_ends_at, 'R')}. Everyone can vote again.`,
+  ].join('\n'), STATUS.runoff.color).setFooter(footer(marker)),
+  rows([button('vote', [event.id], 'Vote in the tie-breaker', { style: ButtonStyle.Success, emoji: '🗳️' })]));
+}
+
+function reminder(store, event, marker) {
+  const winner = winnerOf(store, event);
+  const built = embed('⏰ Movie night reminder', [
+    `Movie night starts ${time(event.starts_at, 'R')} (${time(event.starts_at, 't')}).`,
+    winner ? `🎬 We’re watching ${movieText(winner)}` : '🗳️ The movie is still being decided. Check the card!',
+  ].join('\n'), BRAND).setFooter(footer(marker));
+  if (winner?.poster_url) built.setThumbnail(winner.poster_url);
+  return view(built);
+}
+
+const cancelled = (event, marker) => view(embed('🚫 Movie night cancelled', event.note, STATUS.cancelled.color)
+  .setFooter(footer(marker)));
+
+// ---- extras ----
+function past(store, guildId, index) {
+  const list = page(store.pastEvents(guildId), index, 10);
+  const lines = list.items.map((e) => {
+    const winner = winnerOf(store, e);
+    return `${time(e.starts_at, 'd')} · ${winner ? movieText(winner) : safe(e.name)}`;
+  });
+  return view(
+    embed('📦 Past movie nights', lines.join('\n') || 'Nothing here yet.'),
     [
-      ...(list.items.length ? [select('open', [], 'Choose a movie night…',
-        list.items.map((e) => ({ label: e.name, value: e.id })))] : []),
+      ...(list.items.length ? [select('open', [], 'See a past night…', list.items.map((e) => ({
+        label: winnerOf(store, e)?.title ?? e.name, value: e.id, description: new Date(e.starts_at).toISOString().slice(0, 10),
+      })))] : []),
       ...rows(pager('past', [], list)),
     ],
   );
 }
 
-const help = () => view(embed('❔ How Movie Night works', [
-  '**Suggest:** while suggestions are open, press 💡. Your movie goes straight onto the list.',
-  '**Vote:** press 🗳️ and pick from the menu. One vote each, change it any time before voting closes.',
-  '**Results:** totals are live and public, but nobody can see who voted for what. An organiser announces the result after voting closes.',
-  '',
-  '**Organisers:** `/movie-night setup` chooses the channel, `/movie-night create` plans the next night, and **Admin Controls** on the card runs it.',
-  '',
-  '**Your data:** the bot stores your Discord ID with your votes and suggestions, plus the movie nights and channel settings for this server. It does not store usernames or read your messages. Ask whoever runs the bot if you want your data removed.',
-].join('\n')));
+// TMDB asks for its logo beside the credit. Save an approved one here to show it.
+const LOGO = path.join(__dirname, '..', '..', '..', 'assets', 'tmdb-logo.png');
 
-module.exports = { card, details, ballot, resultMessage, resultDetails, past, help, hasResults, eventSummary };
+function help() {
+  const built = embed('❔ How Movie Night works', [
+  '**Suggest:** press 💡 and type a title. Suggestions close 48 hours before the movie.',
+  '**Vote:** press 🗳️ and pick. One vote each, change it any time. Totals are public; who voted for what is private.',
+  '**Ties:** a one-hour tie-breaker runs. If that ties too, the bot picks one of them at random.',
+  '**Results:** the winner is announced automatically, and reminders follow.',
+  '*With less than 48 hours’ notice, the deadlines are squeezed to fit.*',
+  '',
+  '**Organisers:** `/movie-night` schedules a night; `/movie-night-setup` configures the bot.',
+  '',
+  '**Your data:** your Discord ID is stored with your votes and suggestions. Usernames and messages are not. Title searches are sent to TMDB.',
+  '',
+  `**Credits:** movie data and images from [TMDB](https://www.themoviedb.org). ${ATTRIBUTION}`,
+  ].join('\n'));
+  if (!existsSync(LOGO)) return view(built);
+  built.setThumbnail('attachment://tmdb-logo.png');
+  return { ...view(built), files: [LOGO] };
+}
+
+module.exports = {
+  card, details, ballot, results, matches, announcement, votingNotice, runoffNotice, reminder, cancelled,
+  past, help, eventSummary, hasTotals, ACTIVE,
+};

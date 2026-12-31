@@ -1,22 +1,23 @@
 # 🍿 Movie Night
 
-A Discord bot that runs movie nights from one persistent event card. Members click buttons and pick from menus. Organisers use **Admin Controls** on the same card.
+Run `/movie-night`, enter a date and time, and the bot runs the rest: movie picks, suggestions, voting, tie-breakers, the announcement, a Discord Scheduled Event, reminders and its own status.
 
 ## Features
 
-- One event card per server, showing the active movie night
-- One active night at a time
-- Everyone can suggest movies (up to 3 each), which go straight onto the list
-- Live public totals, percentages and progress bars, without showing who voted for what
-- Voting closes automatically or by hand; results are announced only when an organiser says so
-- Ties shown as ties
-- Several servers, each with its own channel, timezone and data
-- Survives restarts, missed deadlines, deleted messages and failed posts
+- Five varied picks from TMDB, plus member suggestions with TMDB search
+- One persistent card that changes with each stage, with posters and countdowns
+- Public vote totals; who voted for what stays private
+- Automatic deadlines, one-hour tie-breaker and, if still tied, a recorded random pick
+- Automatic winner announcement and reminders
+- A Discord Scheduled Event that is renamed for the winner and completed afterwards
+- One active night per server, with past nights kept
+- Recovers from restarts, deleted cards and events, and failed requests
 
 ## Requirements
 
 - Node.js 22 or newer
 - A Discord application and bot token
+- A free TMDB account for automatic picks (optional; non-commercial use only)
 
 ## Install
 
@@ -29,32 +30,50 @@ copy .env.example .env     # macOS/Linux: cp .env.example .env
 
 Put your bot token in `.env`, then run `npm start`.
 
-## Upgrading from the first version
+## Upgrading an existing installation
 
-- Replace your old `.env` with a copy of `.env.example` and add your token. `DISCORD_CLIENT_ID` and `DISCORD_GUILD_ID` are no longer used.
-- Old events and votes are not imported. If `DATABASE_PATH` still points at the old database, it is left untouched and a `-v2` file is created beside it.
-- Old server-only commands are removed at startup (unless `DEV_GUILD_ID` is set).
-- Run `/movie-night setup` once to post the event card.
+1. Stop the bot. Pull the new code and run `npm install`.
+2. Add `TMDB_API_TOKEN` to your `.env`.
+3. In Discord, give the bot **Create Events**, **Manage Events** and **Connect** (re-invite it, or edit its role).
+4. Run `npm start`. The database is copied to `<database>.backup-v2` before it is upgraded.
+5. Run `/movie-night-setup voice_channel:…`.
+
+How existing nights are converted: open suggestions and voting carry on; voting that had closed but was not announced is now decided and announced automatically; announced nights keep their top-voted movie; finished nights stay in **Past nights**.
+
+To go back, stop the bot, restore the backup file over the database (delete the `-wal` and `-shm` files beside it) and check out the previous commit.
+
+A database from the very first slash-command bot is left untouched, and a `-v2` file is created beside it.
+
+## TMDB setup
+
+1. Create an account at [themoviedb.org](https://www.themoviedb.org/) and request an API key under **Settings → API** (see [getting started](https://developer.themoviedb.org/docs/getting-started)).
+2. Put the **API Read Access Token** (or the shorter API Key) in `.env` as `TMDB_API_TOKEN`.
+3. TMDB's terms require its logo beside the credit. Download an approved logo from their site and save it as `assets/tmdb-logo.png`; it then appears under **How it works** next to the credit.
+
+Without a token everything still works; members supply the movies. TMDB's free API is for non-commercial use.
 
 ## Discord setup
 
 1. In the [Developer Portal](https://discord.com/developers/applications), create an application, open **Bot** and copy the token.
 2. Under **OAuth2 → URL Generator**, tick the `bot` and `applications.commands` scopes.
-3. Tick these permissions: **View Channels, Send Messages, Embed Links, Read Message History**.
+3. Tick: **View Channels, Send Messages, Embed Links, Attach Files, Read Message History, Connect, Create Events, Manage Events**.
 4. Open the generated link and add the bot to your server.
 
-No privileged intents are needed. The bot uses `Guilds` and `GuildMessages` (to notice deleted messages). The artwork in `assets/` can be used as the bot's avatar and banner.
+No privileged intents are needed. The bot uses `Guilds`, `GuildMessages` and `GuildScheduledEvents`. The artwork in `assets/` can be used as its avatar and banner. For a stage channel, the bot must also be a stage moderator.
 
 ## Environment variables
 
 | Name | Required | Meaning |
 | --- | --- | --- |
 | `DISCORD_TOKEN` | Yes | Bot token. Keep it private. |
+| `TMDB_API_TOKEN` | No | Enables TMDB picks and search. |
 | `DEV_GUILD_ID` | No | Registers the command in one server only, where it appears immediately. |
 | `DEFAULT_TIMEZONE` | No | Used at first setup. Default `Australia/Sydney`. |
 | `DATABASE_PATH` | No | Relative to the repository folder. Default `data/movie-night.sqlite`. |
 
 Global registration (the default) also clears leftover server-only commands. If you switch to `DEV_GUILD_ID` after registering globally, the command appears twice; `node clear-commands.js` removes all commands, and the next start registers them again.
+
+Slash commands are registered automatically at startup.
 
 ## Run and test
 
@@ -69,34 +88,49 @@ Run only one copy of the bot per database. The card is re-checked at every start
 
 | Command | Who | Purpose |
 | --- | --- | --- |
-| `/movie-night setup` | Manage Server | Choose the card's `channel`, the `timezone` and an optional `organiser_role` |
-| `/movie-night create` | Organisers | Open the form for the next movie night |
-| `/movie-night help` | Everyone | How it works |
+| `/movie-night` | Organisers | Enter a date and time |
+| `/movie-night-setup` | Manage Server | Settings |
 
-## For organisers
+Discord doesn't allow a command to run on its own and also have subcommands, which is why setup is separate. Help is the **How it works** button on the card.
 
-1. Run `/movie-night setup` in the channel you want. Running it again updates the same card.
-2. Run `/movie-night create`. Leave "Voting closes" blank to close 2 hours before the movie. The card updates with suggestions open.
-3. Use **Admin Controls** to add or remove movies, close suggestions and **Open voting** (at least 2 movies).
-4. When voting has closed, press **Announce results**.
+## Setup
 
-Organisers are people with **Manage Server**. Setting `organiser_role` also lets that role in; it is off unless you set it, and `@everyone` clears it. `/movie-night` is visible to everyone, and each organiser action checks permission.
+Run `/movie-night-setup` with a `voice_channel`. Every other option is optional, and running it again changes only what you pass.
 
-| State | What can happen |
+| Option | Default |
 | --- | --- |
-| Suggestions open | Members suggest; close suggestions; open voting; edit; cancel |
-| Suggestions closed | Reopen suggestions; open voting; edit; cancel |
-| Voting open | Vote; manage movies; close voting; cancel |
-| Voting closed | Announce; reopen with a new deadline; cancel |
-| Results announced | Restore a deleted announcement; mark completed; create the next night |
-| Completed | Listed under **Past nights** |
-| Cancelled | Card shows it until the next night is created |
+| `channel` | Where you run it |
+| `timezone` | `DEFAULT_TIMEZONE` |
+| `duration` | 150 minutes |
+| `reminders` | `24h, 1h, 10m` (`none` to disable) |
+| `suggestion_limit` | 3 per member |
+| `statuses` | On |
+| `organiser_role` | None. `@everyone` clears it |
 
-An announced night completes itself 12 hours after the movie starts, or when you create the next one. A deleted card is recreated. A deleted announcement stays deleted until you press **Restore announcement**.
+## Scheduling
 
-## For members
+Run `/movie-night` and enter a date (`friday`, `14/02`, `2027-02-14`; day before month) and start time (`7:30pm`, `19:30`). At least 1 hour's notice is needed.
 
-Press 💡 **Suggest a movie** while suggestions are open, and 🗳️ **Vote** while voting is open. You can change your vote until it closes.
+## How a night runs
+
+| When | What happens |
+| --- | --- |
+| At once | Discord event "Movie TBC", TMDB picks, fresh card, suggestions open |
+| 48 h before | Suggestions close, voting opens with a notice |
+| 12 h before | Voting closes; winner announced, or a 1 hour tie-breaker |
+| Reminder times | A reminder is posted |
+| Start | Discord event becomes active |
+| Start + duration | Night is completed |
+
+**Short notice** (under 49 hours): voting closes 12 hours before, or with under 24 hours' notice after 80% of the remaining time. Suggestions get half the time until then. A tie-breaker is shortened if the movie is near.
+
+**Ties:** only the tied movies go to a tie-breaker and everyone votes again. A second tie is settled at random. Both are recorded (**Admin Controls → Statistics**). If nobody votes, all movies count as tied.
+
+**Too few movies:** with one, suggestions stay open until the voting deadline and then it wins. With none, the night is cancelled and the channel is told.
+
+**Admin Controls** (on the card) can add, edit or remove movies, open or close voting early, change the date and time, cancel, or restore a deleted announcement. A deleted Discord event is recreated; cancel from Admin Controls instead.
+
+**Statuses** are shared across a bot's servers, so live details only appear when it serves one server.
 
 ## Structure
 
@@ -106,7 +140,8 @@ src/
   bot.js              events, command registration, 15-second scheduler
   app.js              wires the parts together
   config.js
-  core/               rules with no Discord code: store.js, time.js, errors.js
+  tmdb.js             picks, search, caching
+  core/               rules with no Discord code: store.js, schedule.js, time.js, errors.js
   db/                 connection and numbered migrations
   discord/
     router.js         the one interaction handler
@@ -114,6 +149,7 @@ src/
     handlers/         setup, member and organiser actions
     views/            embeds, buttons, menus and forms
     publisher.js      keeps posted messages in step with the database
+    scheduledEvents.js, presence.js
     render.js, ids.js
 test/
 ```
@@ -124,11 +160,12 @@ Changes are saved first, with a note that certain messages are out of date. The 
 
 ## Data
 
-Stored: server, channel and role IDs; movie nights and movies; creator, voter and suggester Discord IDs. No usernames or message content. There is no self-service deletion.
+Stored: server, channel and role IDs; movie nights and movies; creator, voter and suggester Discord IDs. No usernames or message content. Suggested titles are sent to TMDB for searching. There is no self-service deletion.
 
 ## Limitations
 
-- Data from the old bot is not imported.
-- A night whose deadline passes during suggestions waits for an organiser to edit or cancel it.
-- No reminders or pings.
-- English only.
+- Suggestion search happens after you submit the form; Discord forms have no live autocomplete.
+- Data from the first slash-command bot is not imported.
+- Messages and errors are in English.
+- One running copy per database.
+- Duplicate posts are very unlikely but cannot be ruled out.

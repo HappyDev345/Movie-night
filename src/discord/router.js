@@ -15,7 +15,7 @@ const actions = new Map([
 const ephemeral = (content) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 
 /** One handler for every interaction, so buttons keep working after a restart. */
-function createRouter({ store, publisher, config, log = console }) {
+function createRouter({ store, publisher, tmdb, automate, config, log = console }) {
   async function component(interaction) {
     const parsed = parseId(interaction.customId);
     if (!parsed) return; // not ours
@@ -26,6 +26,8 @@ function createRouter({ store, publisher, config, log = console }) {
     }
     const ctx = {
       store,
+      tmdb,
+      log,
       guildId: interaction.guildId,
       userId: interaction.user.id,
       organiser: isOrganiser(interaction, store.guild(interaction.guildId)),
@@ -49,20 +51,20 @@ function createRouter({ store, publisher, config, log = console }) {
     else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
       store.tick();
-      await interaction.editReply(action.run(ctx));
+      await interaction.editReply(await action.run(ctx));
     } catch (error) {
       if (!(error instanceof UserError)) throw error;
       if (inPlace) await interaction.followUp(ephemeral(`⚠️ ${error.message}`));
       else await interaction.editReply({ content: `⚠️ ${error.message}` });
     } finally {
-      await publisher.flush(interaction.guildId);
+      await automate(interaction.guildId);
     }
   }
 
   return async function handle(interaction) {
     try {
       if (interaction.isChatInputCommand()) {
-        if (interaction.commandName === 'movie-night') await setup.run(interaction, { store, publisher, config });
+        await setup.run(interaction, { store, publisher, automate, config });
       } else if (interaction.isAutocomplete()) {
         await setup.autocomplete(interaction);
       } else if (interaction.isMessageComponent() || interaction.isModalSubmit()) {

@@ -1,101 +1,126 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { setup, textOf, idsOf, GUILD } = require('./helpers');
+const { setup, textOf, idsOf, GUILD, HOUR } = require('./helpers');
 
-test('full journey: create, suggest, vote, close, announce', async () => {
-  const t = setup();
-  await t.heartbeat();
-  const [card] = t.channel.all();
-  assert.match(textOf(card), /No movie night planned/);
+test('schedule once, then everything happens by itself', async () => {
+  const t = setup({ token: 'key' });
+  const created = await t.admin('mn:savecreate', { fields: { date: 'friday', time: '7:30pm' } });
+  assert.match(created.text, /Scheduled/);
+  const { id, starts_at: start, opens_at: opens, closes_at: closes } = t.db.prepare('SELECT * FROM events').get();
+  assert.equal(start - opens, 48 * HOUR);
+  assert.equal(start - closes, 12 * HOUR);
+  assert.equal(t.event(id).status, 'collecting_suggestions');
+  assert.equal(t.store.movies(id).length, 5);
+  assert.match(textOf(t.card()), /TMDB pick/);
+  const [discordEvent] = t.discord.scheduled.values();
+  assert.match(discordEvent.name, /Movie TBC/);
+  assert.equal(discordEvent.scheduledEndTime - discordEvent.scheduledStartTime, 150 * 60_000);
 
-  const created = await t.admin('mn:savecreate', { fields: { name: 'Fright Night', starts: 'friday 7:30pm' } });
-  assert.match(created.text, /Created/);
-  const { id } = t.db.prepare('SELECT id FROM events').get();
-  assert.ok(idsOf(card).includes(`mn:suggest:${id}`), 'published automatically');
+  await t.press(`mn:savesuggest:${id}`, { fields: { title: 'Sharknado' } });
+  assert.match(textOf(t.card()), /Sharknado/);
+  const browse = await t.press(`mn:view:${id}:0`);
+  assert.match(JSON.stringify(browse.last.embeds), /image\.tmdb\.org\/t\/p\/w342/);
 
-  await t.press(`mn:savesuggest:${id}`, { fields: { title: 'Coraline', year: '2009', link: 'https://imdb.com/x' } });
-  await t.press(`mn:savesuggest:${id}`, { user: 'member-2', fields: { title: 'Get Out' } });
-  assert.match(textOf(card), /Coraline/, 'suggestions appear straight away');
-  await t.admin(`mn:closesuggestions:${id}`);
-  assert.match((await t.press(`mn:savesuggest:${id}`, { fields: { title: 'Up' } })).text + '', /closed/);
-  await t.admin(`mn:openvoting:${id}`);
+  await t.at(opens);
+  assert.equal(t.event(id).status, 'voting');
+  assert.equal(t.posts(/Voting is open!/).length, 1);
+  assert.match((await t.press(`mn:savesuggest:${id}`, { fields: { title: 'Late' } })).text, /Suggestions are closed/);
+  const [a, b] = t.store.movies(id).map((m) => m.id);
+  assert.match((await t.press(`mn:cast:${id}:0`, { values: [String(a)] })).text, /Vote saved/);
+  assert.match((await t.press(`mn:cast:${id}:0`, { values: [String(b)] })).text, /Vote updated/);
+  await t.press(`mn:cast:${id}:0`, { user: 'member-2', values: [String(b)] });
+  await t.press(`mn:cast:${id}:0`, { user: 'member-3', values: [String(a)] });
+  await t.at(t.clock.now + 6000);
+  assert.match(textOf(t.card()), /67%.*2 votes/);
+  assert.match(textOf(t.card()), /3 participants/);
+  assert.doesNotMatch(textOf(t.card()), /member-[23]/, 'who voted is never shown');
 
-  const [coraline, getOut] = t.store.movies(id).map((m) => m.id);
-  assert.match((await t.press(`mn:cast:${id}:0`, { values: [String(coraline)] })).text, /Vote saved/);
-  assert.match((await t.press(`mn:cast:${id}:0`, { values: [String(getOut)] })).text, /Vote updated/);
-  await t.press(`mn:cast:${id}:0`, { user: 'member-2', values: [String(getOut)] });
-  await t.press(`mn:cast:${id}:0`, { user: 'member-3', values: [String(coraline)] });
-  await t.press(`mn:cast:${id}:0`, { user: 'member-4', values: [String(coraline)] });
-  t.clock.now += 6000;
-  await t.heartbeat();
-  assert.match(textOf(card), /2-way tie for the lead/);
-  assert.match(textOf(card), /50% · 2 votes/);
-  assert.match(textOf(card), /4 participants/);
-  assert.doesNotMatch(textOf(card), /member-|<@/, 'voters are never shown');
-  await t.press(`mn:cast:${id}:0`, { user: 'member-3', values: [String(getOut)] });
+  await t.at(start - 24 * HOUR);
+  assert.equal(t.posts(/Movie night reminder/).length, 1);
+  await t.at(closes);
+  assert.equal(t.event(id).status, 'winner_announced');
+  const winner = t.store.movies(id).find((m) => m.id === b).title;
+  assert.equal(t.posts(/We have a winner!/).length, 1);
+  assert.match(textOf(t.card()), new RegExp(`🏆 \\*\\*${winner}`));
+  assert.equal(discordEvent.name, `Movie Night: ${winner}`);
+  assert.equal(discordEvent.scheduledStartTime, start, 'time is unchanged');
 
-  t.clock.now = t.store.event(GUILD, id).closes_at;
-  await t.heartbeat();
-  assert.equal(t.store.event(GUILD, id).status, 'closed');
-  assert.equal(t.channel.all().length, 1, 'nothing is announced automatically');
-  assert.match(textOf(card), /Winner: \*\*Get Out\*\*/);
-
-  assert.ok((await t.admin('mn:panel')).ids.includes(`mn:confirmannounce:${id}`));
-  await t.admin(`mn:announce:${id}`);
-  assert.match((await t.admin(`mn:announce:${id}`)).text, /only be announced once/);
-  assert.equal(t.channel.all().length, 2);
-  assert.match(textOf(t.channel.all()[1]), /75%/);
-  assert.equal(t.store.event(GUILD, id).status, 'announced');
+  for (const [before, total] of [[HOUR, 2], [HOUR, 2], [10 * 60_000, 3]]) {
+    await t.at(start - before);
+    assert.equal(t.posts(/Movie night reminder/).length, total, 'each reminder once');
+  }
+  await t.at(start + 1);
+  assert.equal(discordEvent.status, 2, 'active');
+  await t.at(start + 150 * 60_000);
+  assert.equal(t.event(id).status, 'completed');
+  assert.equal(discordEvent.status, 3, 'completed');
+  assert.match(textOf(t.card()), /Completed/);
+  assert.match(textOf(t.card()), /discord\.com\/events/);
+  assert.match((await t.press('mn:past:0')).text, new RegExp(winner));
   assert.deepEqual(t.errors, []);
 });
 
-test('ties are announced as ties and an empty vote has no winner', async () => {
+test('a tie starts a runoff between only the tied movies', async () => {
   const t = setup();
-  const run = async (n) => { await t.admin(`mn:close:${n.id}`); await t.admin(`mn:announce:${n.id}`); };
-  const tied = t.night({ name: 'Tie' });
-  t.store.vote(GUILD, tied.id, 'a', tied.movies[0]);
-  t.store.vote(GUILD, tied.id, 'b', tied.movies[1]);
-  await run(tied);
-  await run(t.night({ name: 'Empty' }));
-  const all = t.channel.all().map(textOf).join('\n');
-  assert.match(all, /2-way tie!/);
-  assert.match(all, /No votes were cast/);
-});
-
-test('votes are batched into one card edit, and unchanged cards are not edited', async () => {
-  const t = setup();
-  const n = t.night();
-  await t.heartbeat();
-  t.clock.now += 6000;
+  const n = await t.night({ movies: 'Arrival\nPaddington\nHeat' });
+  await t.at(t.event(n.id).opens_at);
   t.store.vote(GUILD, n.id, 'a', n.movies[0]);
-  await t.heartbeat();
-  const edits = t.discord.control.edits;
-  for (const user of ['b', 'c', 'd']) {
-    await t.press(`mn:cast:${n.id}:0`, { user, values: [String(n.movies[1])] });
-  }
-  assert.equal(t.discord.control.edits, edits, 'held back');
-  t.clock.now += 6000;
-  await t.heartbeat();
-  assert.equal(t.discord.control.edits, edits + 1);
-  t.publisher.verify();
-  await t.heartbeat();
-  assert.equal(t.discord.control.edits, edits + 1);
-  t.publisher.stop();
+  t.store.vote(GUILD, n.id, 'b', n.movies[1]);
+  await t.at(t.event(n.id).closes_at);
+  const event = t.event(n.id);
+  assert.equal(event.status, 'runoff');
+  assert.equal(event.runoff_ends_at - t.clock.now, HOUR);
+  assert.equal(t.posts(/It’s a tie!/).length, 1);
+  assert.match(textOf(t.card()), /Tie-breaker/);
+  assert.doesNotMatch(textOf(t.card()), /Heat/);
+  assert.throws(() => t.store.vote(GUILD, n.id, 'c', n.movies[2]), /isn’t part/);
+  await t.press(`mn:cast:${n.id}:0`, { user: 'a', values: [String(n.movies[1])] });
+  assert.equal(t.store.results(n.id, 'runoff').total, 1);
+  await t.at(event.runoff_ends_at);
+  assert.equal(t.event(n.id).winner_movie_id, n.movies[1]);
+  assert.equal(t.event(n.id).decided_by, 'runoff');
 });
 
-test('closed voting can be reopened until it is announced', async () => {
-  const t = setup();
-  const n = t.night();
-  await t.admin(`mn:close:${n.id}`);
-  assert.equal((await t.admin(`mn:reopen:${n.id}`)).modal.custom_id, `mn:savereopen:${n.id}`);
-  await t.admin(`mn:savereopen:${n.id}`, { fields: { closes: 'friday 6pm' } });
-  assert.equal(t.store.event(GUILD, n.id).status, 'voting');
+test('a tied runoff is settled at random and recorded', async () => {
+  const t = setup({ random: () => 1 });
+  const n = await t.night();
+  await t.at(t.event(n.id).opens_at);
+  await t.at(t.event(n.id).closes_at); // nobody voted: everything is tied
+  await t.at(t.event(n.id).runoff_ends_at);
+  assert.equal(t.event(n.id).winner_movie_id, n.movies[1]);
+  const ties = t.db.prepare('SELECT * FROM ties ORDER BY id').all();
+  assert.deepEqual(ties.map((x) => [x.round, x.method, x.winner_id]), [['main', 'runoff', null], ['runoff', 'random', n.movies[1]]]);
+  assert.deepEqual(JSON.parse(ties[1].movie_ids), n.movies);
+  assert.equal(t.posts(/Picked at random/).filter((m) => !idsOf(m).length).length, 1);
 });
 
-test('form mistakes keep what was typed', async () => {
-  const t = setup();
-  const failed = await t.admin('mn:savecreate', { fields: { name: 'Oops', starts: 'sometime soon' } });
-  assert.match(failed.text, /couldn’t read/);
-  assert.match(JSON.stringify((await t.admin('mn:create')).modal), /sometime soon/);
+test('too few movies never leaves a night stuck', async () => {
+  const lonely = setup();
+  const one = await lonely.night({ movies: 'Heat' });
+  await lonely.at(lonely.event(one.id).opens_at);
+  assert.equal(lonely.event(one.id).status, 'collecting_suggestions');
+  await lonely.at(lonely.event(one.id).closes_at);
+  assert.equal(lonely.event(one.id).winner_movie_id, one.movies[0]);
+
+  const empty = setup();
+  const none = await empty.night({ movies: null });
+  await empty.at(empty.event(none.id).closes_at);
+  assert.equal(empty.event(none.id).status, 'cancelled');
+  assert.equal(empty.posts(/Nobody suggested/).filter((m) => !idsOf(m).length).length, 1);
+});
+
+test('member picks a TMDB match from the search', async () => {
+  const t = setup({ token: 'key' });
+  t.tmdbApi.films = [];
+  const n = await t.night({ movies: null });
+  t.tmdbApi.films = require('./helpers').FILMS;
+  t.db.exec('DELETE FROM tmdb_cache');
+  const found = await t.press(`mn:savesuggest:${n.id}`, { fields: { title: 'inter' } });
+  assert.match(found.text, /Which one/);
+  await t.press(`mn:pick:${n.id}`, { values: ['157336'] });
+  const [movie] = t.store.movies(n.id);
+  assert.deepEqual([movie.title, movie.tmdb_id, movie.source, movie.suggested_by], ['Interstellar', 157336, 'member', 'member-1']);
+  const again = await t.press(`mn:savesuggest:${n.id}`, { fields: { title: 'x', link: 'https://www.themoviedb.org/movie/157336-interstellar' } });
+  assert.match(again.text, /already on the list/);
 });

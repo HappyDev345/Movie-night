@@ -2,11 +2,11 @@
 const { UserError } = require('../../core/errors');
 const { formatInput } = require('../../core/time');
 const views = require('../views/organiser');
-const { eventModal, addMoviesModal, movieModal, reopenModal } = require('../views/modals');
+const { scheduleModal, editModal, addMoviesModal, movieModal } = require('../views/modals');
 const { button, rows, view, embed, ButtonStyle, movieText, safe } = require('../views/common');
 const { id } = require('../ids');
 
-const EVENT_FIELDS = ['name', 'starts', 'closes', 'description'];
+const EVENT_FIELDS = ['date', 'time'];
 
 // What someone typed into a rejected form, so "Try again" isn't blank. Losing it is harmless.
 const drafts = new Map();
@@ -17,7 +17,6 @@ function remember(key, values) {
 }
 
 const manage = (ctx, eventId, notice) => views.manage(ctx.store, ctx.store.event(ctx.guildId, eventId), notice);
-const EVENT_FORM = 'Create movie night';
 
 function formFailed(error, retry, args) {
   if (!(error instanceof UserError)) throw error;
@@ -45,9 +44,8 @@ function ask(question, action, back) {
   };
 }
 
-/** Also used by `/movie-night create`. */
-const createForm = (ctx) => eventModal('savecreate', [], EVENT_FORM,
-  ctx.store.guild(ctx.guildId).timezone, drafts.get(draftKey(ctx)));
+/** Also used by `/movie-night`. */
+const createForm = (ctx) => scheduleModal(ctx.store.guild(ctx.guildId).timezone, drafts.get(draftKey(ctx)));
 
 const handlers = {
   panel: { run: (ctx) => views.panel(ctx.store, ctx.guildId) },
@@ -60,7 +58,7 @@ const handlers = {
       try {
         const event = ctx.store.createEvent(ctx.guildId, ctx.userId, input);
         drafts.delete(draftKey(ctx));
-        return manage(ctx, event.id, '✅ **Created.** The card is live and suggestions are open.');
+        return manage(ctx, event.id, '✅ **Scheduled.** That’s all you need to do: I’ll take it from here.');
       } catch (error) {
         remember(draftKey(ctx), input);
         return formFailed(error, 'create', []);
@@ -71,23 +69,18 @@ const handlers = {
     modal: true,
     run(ctx) {
       const event = ctx.store.event(ctx.guildId, ctx.args[0]);
-      const zone = ctx.store.guild(ctx.guildId).timezone;
-      return eventModal('saveedit', [event.id], 'Edit movie night', zone, drafts.get(draftKey(ctx, event.id)) ?? {
-        name: event.name,
-        description: event.description,
-        starts: formatInput(event.starts_at, zone),
-        closes: formatInput(event.closes_at, zone),
-      });
+      const [date, time] = formatInput(event.starts_at, ctx.store.guild(ctx.guildId).timezone).split(' ');
+      return editModal(event.id, drafts.get(draftKey(ctx, event.id)) ?? { date, time, name: event.name });
     },
   },
   saveedit: {
     run(ctx) {
       const [eventId] = ctx.args;
-      const input = ctx.fields(...EVENT_FIELDS);
+      const input = ctx.fields(...EVENT_FIELDS, 'name');
       try {
         ctx.store.editEvent(ctx.guildId, eventId, input);
         drafts.delete(draftKey(ctx, eventId));
-        return manage(ctx, eventId, '✅ Details saved.');
+        return manage(ctx, eventId, '✅ Saved.');
       } catch (error) {
         remember(draftKey(ctx, eventId), input);
         return formFailed(error, 'edit', [eventId]);
@@ -142,30 +135,13 @@ const handlers = {
     },
   },
 
-  opensuggestions: simple('openSuggestions', '💡 Suggestions are open.'),
-  closesuggestions: simple('closeSuggestions', '⏸️ Suggestions are closed.'),
   openvoting: simple('openVoting', '🗳️ Voting is open.'),
-  confirmclose: ask(() => 'Close voting now? Results won’t be announced until you say so.', 'close', 'panel'),
-  close: simple('closeVoting', '🔒 Voting closed.'),
-  reopen: {
-    modal: true,
-    run(ctx) {
-      const event = ctx.store.event(ctx.guildId, ctx.args[0]);
-      return reopenModal(event.id, ctx.store.guild(ctx.guildId).timezone);
-    },
-  },
-  savereopen: {
-    run(ctx) {
-      ctx.store.reopenVoting(ctx.guildId, ctx.args[0], ctx.fields('closes').closes);
-      return manage(ctx, ctx.args[0], '🔓 Voting is open again.');
-    },
-  },
-  confirmannounce: ask(() => 'Post the results publicly? This can only be done once.', 'announce', 'panel'),
-  announce: simple('announce', '📣 Announcing the results.'),
-  confirmcancel: ask((ctx, event) => `Cancel **${safe(event.name)}**? This can’t be undone.`, 'cancel', 'panel'),
+  confirmclose: ask(() => 'Close this round of voting now? A tie starts a tie-breaker.', 'close', 'panel'),
+  close: simple('closeVoting', '🔒 Round closed.'),
+  confirmcancel: ask((ctx, event) => `Cancel **${safe(event.name)}**? The Discord event is cancelled too. This can’t be undone.`, 'cancel', 'panel'),
   cancel: simple('cancelEvent', '🚫 Cancelled.'),
   complete: simple('completeEvent', '✅ Marked completed.'),
-  repost: simple('repostResult', '🔁 Sending. An announcement that already exists is not posted twice.'),
+  repost: simple('repostResult', '🔁 Sending. An announcement that still exists isn’t posted twice.'),
 };
 
 module.exports = { handlers, createForm };

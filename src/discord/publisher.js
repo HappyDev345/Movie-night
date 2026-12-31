@@ -11,7 +11,7 @@ const { createHash } = require('node:crypto');
 
 const UNKNOWN_MESSAGE = 10008;
 
-const markerFor = (row) => `ref ${row.kind}-${row.event_id ?? 0}`;
+const markerFor = (row) => (row.kind === 'dashboard' ? 'ref card' : `ref ${row.key}`);
 
 function createPublisher({ store, client, render, log = console }) {
   const { db } = store;
@@ -52,12 +52,13 @@ function createPublisher({ store, client, render, log = console }) {
       if (!payload) return done();
       const hash = createHash('sha1').update(JSON.stringify(payload)).digest('hex');
 
-      // Dashboard and cards follow the configured channel; results stay where posted.
-      if (row.kind !== 'result' && row.message_id && row.channel_id !== home) {
+      // The card follows the configured channel, and is reposted for a new night.
+      // Everything else stays where it was posted.
+      if (row.kind === 'dashboard' && row.message_id && (row.channel_id !== home || row.hash === 'repost')) {
         const oldChannel = await client.channels.fetch(row.channel_id).catch(() => null);
         const old = oldChannel && await fetchMessage(oldChannel, row.message_id).catch(() => null);
         await old?.delete().catch((error) => log.warn(`Could not remove old ${key}:`, error.message));
-        set(key, { message_id: null, channel_id: null, sending: 0 });
+        set(key, { message_id: null, channel_id: null, sending: 0, hash: null });
         row = read(key);
       }
 
@@ -66,8 +67,8 @@ function createPublisher({ store, client, render, log = console }) {
       let message = null;
       if (row.message_id) {
         message = await fetchMessage(channel, row.message_id);
-        // A moderator deleted a result: respect that (organisers can resend it).
-        if (!message && row.kind === 'result' && row.sent > 0) return done();
+        // A moderator deleted a one-off post: respect that (results can be resent).
+        if (!message && row.kind !== 'dashboard' && row.sent > 0) return done();
       } else if (row.sending) {
         message = await findSent(channel, marker);
       }
@@ -80,16 +81,13 @@ function createPublisher({ store, client, render, log = console }) {
         message = await channel.send({
           ...payload,
           // Includes the revision so a deliberate resend isn't swallowed as a repeat.
-          nonce: `${row.kind[0]}-${row.event_id ?? row.guild_id.slice(-12)}-${revision}`.slice(0, 25),
+          nonce: createHash('sha1').update(`${key}:${revision}`).digest('hex').slice(0, 24),
           enforceNonce: true,
         });
       }
       const published = row.hash === hash && row.message_id === message.id ? row.published_at : store.now();
       set(key, { message_id: message.id, channel_id: channelId, sending: 0, hash, published_at: published });
-      db.transaction(() => {
-        done();
-        if (row.kind === 'result') store.markAnnounced(row.event_id);
-      })();
+      done();
     } catch (error) {
       // 10003: the channel is gone, so start again in the current one. Any other 4xx
       // means Discord definitely refused a new message, so nothing needs searching for.
@@ -106,7 +104,7 @@ function createPublisher({ store, client, render, log = console }) {
     // A delivery can dirty other messages (result posted -> card), hence the passes.
     for (let pass = 0; pass < 3; pass += 1) {
       const due = db.prepare(`SELECT key FROM messages WHERE guild_id = ? AND wanted > sent AND next_attempt_at <= ?
-        ORDER BY CASE kind WHEN 'result' THEN 0 WHEN 'card' THEN 1 ELSE 2 END, event_id`).all(guildId, store.now());
+        ORDER BY CASE kind WHEN 'dashboard' THEN 1 ELSE 0 END, event_id`).all(guildId, store.now());
       if (!due.length) return;
       for (const { key } of due) await deliver(key);
     }
@@ -147,7 +145,7 @@ function createPublisher({ store, client, render, log = console }) {
       db.prepare("UPDATE messages SET wanted = wanted + 1, attempts = 0, next_attempt_at = 0 WHERE kind = 'dashboard'").run();
     },
     async messageDeleted(messageId) {
-      const row = db.prepare("SELECT * FROM messages WHERE message_id = ? AND kind != 'result'").get(messageId);
+      const row = db.prepare("SELECT * FROM messages WHERE message_id = ? AND kind = 'dashboard'").get(messageId);
       if (!row) return;
       store.touch(row.guild_id, row.kind, row.event_id);
       await flush(row.guild_id);

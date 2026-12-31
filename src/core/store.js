@@ -1,12 +1,15 @@
 'use strict';
+const { randomInt } = require('node:crypto');
 const { UserError } = require('./errors');
 const { parseWhen, checkTimezone } = require('./time');
+const { plan, runoffEnd, HOUR, MIN_NOTICE } = require('./schedule');
 
-const LIMITS = { movies: 100, suggestionsPerMember: 3 };
-const COMPLETE_AFTER = 12 * 3600_000; // after the movie starts
+const LIMITS = { movies: 100 };
 const VOTE_REFRESH = 5_000; // at most one card redraw per this long while votes arrive
-const ACTIVE = ['draft', 'suggestions', 'voting', 'closed', 'announced'];
-const EDITABLE = ['draft', 'suggestions', 'voting'];
+const ACTIVE = ['scheduled', 'collecting_suggestions', 'voting', 'runoff', 'winner_announced'];
+const SUGGESTING = ['scheduled', 'collecting_suggestions'];
+const EDITABLE = [...SUGGESTING, 'voting', 'runoff'];
+const ACTIVE_SQL = ACTIVE.map((s) => `'${s}'`).join(',');
 
 const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 
@@ -48,28 +51,40 @@ function titleKey(title) {
   return key || title.toLowerCase();
 }
 
-function createStore(db, { now = () => Date.now() } = {}) {
+/** "24h, 1h, 10m" (or plain minutes) → [1440, 60, 10] */
+function parseReminders(text) {
+  if (/^\s*(none|off)\s*$/i.test(text)) return [];
+  const minutes = String(text).split(',').map((part) => {
+    const match = part.trim().match(/^(\d{1,5})\s*(m|h|d)?$/i);
+    const value = match && Number(match[1]) * { m: 1, h: 60, d: 1440 }[(match[2] ?? 'm').toLowerCase()];
+    if (!value || value > 14 * 1440) throw new UserError('Reminders look like `24h, 1h, 10m` (or `none`).');
+    return value;
+  });
+  if (minutes.length > 5) throw new UserError('Use at most 5 reminders.');
+  return [...new Set(minutes)].sort((a, b) => b - a);
+}
+
+function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const tx = (fn) => db.transaction(fn).immediate();
 
   // ---- message outbox ----
-  function touch(guildId, kind, eventId = null) {
-    const key = kind === 'dashboard' ? `dashboard:${guildId}` : `${kind}:${eventId}`;
+  const keyFor = (guildId, kind, eventId) => (kind === 'dashboard' ? `dashboard:${guildId}` : `${kind}:${eventId}`);
+  function touch(guildId, kind, eventId = null, key = keyFor(guildId, kind, eventId)) {
     run(`INSERT INTO messages (key, guild_id, kind, event_id) VALUES (?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET wanted = wanted + 1, attempts = 0, next_attempt_at = 0`,
     key, guildId, kind, eventId);
   }
-  const hasMessage = (key) => Boolean(get('SELECT 1 FROM messages WHERE key = ?', key));
+  const message = (key) => get('SELECT * FROM messages WHERE key = ?', key);
 
   /** Marks the card (and any announcement) as out of date. */
-  function changed(event) {
-    touch(event.guild_id, 'dashboard');
-    if (hasMessage(`result:${event.id}`)) touch(event.guild_id, 'result', event.id);
+  function changed(row) {
+    touch(row.guild_id, 'dashboard');
+    if (message(`result:${row.id}`)) touch(row.guild_id, 'result', row.id);
   }
 
-  /** For votes: redraw the card soon, batching whatever arrives in the meantime. */
   function touchSoon(guildId) {
     run(`UPDATE messages SET wanted = wanted + 1, next_attempt_at = MAX(next_attempt_at, published_at + ?)
          WHERE key = ?`, VOTE_REFRESH, `dashboard:${guildId}`);
@@ -77,6 +92,7 @@ function createStore(db, { now = () => Date.now() } = {}) {
 
   // ---- lookups ----
   const guild = (guildId) => get('SELECT * FROM guilds WHERE guild_id = ?', guildId);
+  const byId = (eventId) => get('SELECT * FROM events WHERE id = ?', eventId);
 
   function event(guildId, eventId) {
     const row = get('SELECT * FROM events WHERE id = ? AND guild_id = ?', eventId, guildId);
@@ -84,11 +100,12 @@ function createStore(db, { now = () => Date.now() } = {}) {
     return row;
   }
 
-  function inState(row, states, message) {
-    if (!states.includes(row.status)) throw new UserError(message);
+  function inState(row, states, text) {
+    if (!states.includes(row.status)) throw new UserError(text);
     return row;
   }
 
+  const activeEvent = (guildId) => get(`SELECT * FROM events WHERE guild_id = ? AND status IN (${ACTIVE_SQL})`, guildId);
   const movies = (eventId) => all('SELECT * FROM movies WHERE event_id = ? ORDER BY id', eventId);
 
   function movie(eventId, movieId) {
@@ -97,246 +114,274 @@ function createStore(db, { now = () => Date.now() } = {}) {
     return row;
   }
 
-  function assertNewTitle(eventId, item, exceptId = 0) {
+  function findDuplicate(eventId, item, exceptId = 0) {
     const key = titleKey(item.title);
-    const same = movies(eventId).some((m) => m.id !== exceptId && titleKey(m.title) === key
-      && (!m.year || !item.year || m.year === item.year));
-    if (same) throw new UserError(`“${item.title}” is already on the list.`);
+    return movies(eventId).find((m) => m.id !== exceptId && ((item.tmdbId && m.tmdb_id === item.tmdbId)
+      || (titleKey(m.title) === key && (!m.year || !item.year || m.year === item.year))));
   }
 
-  function insertMovie(eventId, item, suggestedBy = null) {
-    assertNewTitle(eventId, item);
+  function insertMovie(eventId, item, source, userId = null) {
+    if (findDuplicate(eventId, item)) throw new UserError(`“${item.title}” is already on the list.`);
     if (movies(eventId).length >= LIMITS.movies) {
       throw new UserError(`A movie night can have at most ${LIMITS.movies} movies.`);
     }
-    run('INSERT INTO movies (event_id, title, year, link, suggested_by) VALUES (?, ?, ?, ?, ?)',
-      eventId, item.title, item.year, item.link, suggestedBy);
+    run(`INSERT INTO movies (event_id, title, year, link, source, suggested_by, tmdb_id, overview, poster_url, rating)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, eventId, item.title, item.year ?? null, item.link ?? null, source,
+    userId, item.tmdbId ?? null, item.overview ?? null, item.posterUrl ?? null, item.rating ?? null);
   }
 
-  function eventFields(input, zone, existing) {
-    const name = clean(input.name);
-    if (!name) throw new UserError('Give the movie night a name.');
-    if (name.length > 80) throw new UserError('Names can be at most 80 characters.');
-    const description = String(input.description ?? '').trim().slice(0, 500);
-    const startsAt = parseWhen(input.starts, zone, now(), 'Movie time');
-    const locked = existing && !EDITABLE.includes(existing.status);
-    let closesAt = existing?.closes_at;
-    if (!locked) {
-      closesAt = clean(input.closes)
-        ? parseWhen(input.closes, zone, now(), 'Voting closes')
-        : startsAt - 2 * 3600_000;
-      if (closesAt <= now()) {
-        throw new UserError(clean(input.closes)
-          ? 'Voting must close in the future.'
-          : 'Voting closes 2 hours before the movie by default, which has passed. Enter a closing time.');
-      }
-      if (closesAt > startsAt) throw new UserError('Voting must close before the movie starts.');
-    } else {
-      if (clean(input.closes) && parseWhen(input.closes, zone, now(), 'Voting closes') !== closesAt) {
-        throw new UserError('Voting has closed. Use **Reopen voting** to set a new deadline.');
-      }
-      if (closesAt > startsAt) throw new UserError('The movie can’t start before voting closed.');
-    }
-    // Forms only hold whole minutes, so an unchanged time must not count as "in the past".
-    if (startsAt <= now() && startsAt !== existing?.starts_at) {
-      throw new UserError('The movie time must be in the future.');
-    }
-    return { name, description, startsAt, closesAt };
-  }
-
-  function results(eventId) {
+  /** Vote totals for the main round or the runoff. */
+  function results(eventId, round = 'main') {
+    const table = round === 'runoff' ? 'runoff_votes' : 'votes';
     const rows = all(`SELECT m.*, COUNT(v.user_id) AS votes FROM movies m
-      LEFT JOIN votes v ON v.movie_id = m.id AND v.event_id = m.event_id
-      WHERE m.event_id = ? GROUP BY m.id ORDER BY votes DESC, m.id`, eventId);
+      LEFT JOIN ${table} v ON v.movie_id = m.id AND v.event_id = m.event_id
+      WHERE m.event_id = ? ${round === 'runoff' ? 'AND m.in_runoff = 1' : ''}
+      GROUP BY m.id ORDER BY votes DESC, m.id`, eventId);
     const total = rows.reduce((sum, row) => sum + row.votes, 0);
-    const top = total ? rows[0].votes : 0;
+    const top = rows.length ? rows[0].votes : 0;
     return {
       total,
+      round,
       rows: rows.map((row) => ({ ...row, percent: total ? Math.round((row.votes / total) * 100) : 0 })),
-      winners: rows.filter((row) => top && row.votes === top),
+      leaders: rows.filter((row) => row.votes === top), // everyone, if nobody voted
     };
   }
+  const roundOf = (row) => (row.status === 'runoff' || get('SELECT 1 FROM movies WHERE event_id = ? AND in_runoff = 1', row.id)
+    ? 'runoff' : 'main');
 
-  function closeVoting(row) {
-    const done = run("UPDATE events SET status = 'closed' WHERE id = ? AND status = 'voting'", row.id);
-    if (!done.changes) return false;
-    changed(row);
-    return true;
-  }
-
-  function complete(row) {
-    run("UPDATE events SET status = 'archived' WHERE id = ?", row.id);
+  // ---- transitions ----
+  function setState(row, fields) {
+    const names = Object.keys(fields);
+    run(`UPDATE events SET ${names.map((n) => `${n} = ?`).join(', ')} WHERE id = ?`, ...names.map((n) => fields[n]), row.id);
     changed(row);
   }
 
-  const activeEvent = (guildId) => get(`SELECT * FROM events WHERE guild_id = ? AND status IN
-    ('draft','suggestions','voting','closed','announced')`, guildId);
+  function declare(row, movieId, method) {
+    setState(row, { status: 'winner_announced', winner_movie_id: movieId, decided_by: method });
+    touch(row.guild_id, 'result', row.id);
+  }
 
-  /** A simple transition, checked and applied atomically. */
-  function move(guildId, eventId, from, to, message) {
-    return tx(() => {
-      const row = inState(event(guildId, eventId), from, message);
-      run('UPDATE events SET status = ? WHERE id = ?', to, row.id);
-      changed(row);
+  function recordTie(row, round, ids, winnerId, method) {
+    run('INSERT INTO ties (event_id, round, movie_ids, winner_id, method, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      row.id, round, JSON.stringify(ids), winnerId, method, now());
+  }
+
+  function cancel(row, note) {
+    setState(row, { status: 'cancelled', note });
+    // Anything not yet posted must not go out.
+    run("DELETE FROM messages WHERE event_id = ? AND message_id IS NULL AND sending = 0 AND kind != 'cancelled'", row.id);
+    if (note) touch(row.guild_id, 'cancelled', row.id);
+  }
+
+  /** Ends the current round: a winner, a runoff, or (for a tied runoff) a random pick. */
+  function closeRound(row) {
+    const round = row.status === 'runoff' ? 'runoff' : 'main';
+    const { leaders } = results(row.id, round);
+    const ids = leaders.map((m) => m.id);
+    if (!ids.length) return cancel(row, 'There were no movies left to choose from.');
+    if (ids.length === 1) return declare(row, ids[0], round === 'runoff' ? 'runoff' : 'vote');
+    if (round === 'main' && now() < row.starts_at) {
+      recordTie(row, round, ids, null, 'runoff');
+      for (const id of ids) run('UPDATE movies SET in_runoff = 1 WHERE id = ?', id);
+      setState(row, { status: 'runoff', runoff_ends_at: runoffEnd(row.starts_at, now()) });
+      return touch(row.guild_id, 'runoff', row.id);
+    }
+    const winner = ids[random(ids.length)];
+    recordTie(row, round, ids, winner, 'random');
+    return declare(row, winner, 'random');
+  }
+
+  function startVoting(row) {
+    let closesAt = row.closes_at;
+    // Opening late (the bot was off, or too few movies): still give people a chance.
+    if (closesAt <= now()) closesAt = now() + Math.min(HOUR, Math.max(60_000, Math.round((row.starts_at - now()) / 2)));
+    setState(row, { status: 'voting', opens_at: now(), closes_at: closesAt });
+    touch(row.guild_id, 'voting', row.id);
+  }
+
+  /** One due transition for an event. Returns true if something moved. */
+  function step(row) {
+    const t = now();
+    if (row.status === 'collecting_suggestions' && t >= row.opens_at) {
+      const list = movies(row.id);
+      if (list.length >= 2 && t < row.starts_at) { startVoting(row); return true; }
+      if (t >= row.closes_at || t >= row.starts_at) {
+        if (!list.length) cancel(row, 'Nobody suggested a movie in time.');
+        else declare(row, list[random(list.length)].id, list.length === 1 ? 'only' : 'random');
+        return true;
+      }
+    }
+    if (row.status === 'voting' && t >= row.closes_at) { closeRound(row); return true; }
+    if (row.status === 'runoff' && t >= row.runoff_ends_at) { closeRound(row); return true; }
+    if (row.status === 'winner_announced' && t >= row.starts_at + row.duration_min * 60_000) {
+      setState(row, { status: 'completed' });
+      return true;
+    }
+    return false;
+  }
+
+  /** Queues the reminder that has just come due, once per start time. */
+  function queueReminders(row) {
+    const t = now();
+    if (!ACTIVE.includes(row.status) || row.status === 'scheduled' || t >= row.starts_at) return;
+    const due = JSON.parse(`[${guild(row.guild_id).reminders}]`).filter((m) => row.starts_at - m * 60_000 <= t);
+    due.sort((a, b) => a - b).forEach((minutes, index) => {
+      const key = `reminder:${row.id}:${minutes}:${row.starts_at / 60_000}`;
+      if (message(key)) return;
+      touch(row.guild_id, 'reminder', row.id, key);
+      // Only the latest is worth sending, and none that were already past when scheduled.
+      if (index > 0 || row.starts_at - minutes * 60_000 < row.reminders_from) {
+        run('UPDATE messages SET sent = wanted WHERE key = ?', key);
+      }
     });
   }
 
-  return {
-    db,
-    now,
-    guild,
-    event,
-    movies,
-    movie,
-    results,
-    changed,
-    touch,
+  function timing(input, zone) {
+    const date = clean(input.date);
+    const time = clean(input.time);
+    if (!date || !time) throw new UserError('Enter both a date and a start time.');
+    const startsAt = parseWhen(`${date} ${time}`, zone, now(), 'Start');
+    if (startsAt <= now()) throw new UserError('That time is in the past.');
+    if (startsAt - now() < MIN_NOTICE) throw new UserError('Please give at least 1 hour’s notice.');
+    if (startsAt - now() > 365 * 24 * HOUR) throw new UserError('That is more than a year away.');
+    return startsAt;
+  }
 
-    configureGuild(guildId, { channelId, timezone, organiserRoleId }) {
-      const zone = checkTimezone(timezone);
+  return {
+    db, now, guild, event, byId, movies, movie, results, roundOf, changed, touch, activeEvent, findDuplicate,
+
+    currentEvent(guildId) {
+      return activeEvent(guildId) ?? get('SELECT * FROM events WHERE guild_id = ? ORDER BY id DESC LIMIT 1', guildId);
+    },
+    pastEvents(guildId) {
+      return all("SELECT * FROM events WHERE guild_id = ? AND status = 'completed' ORDER BY starts_at DESC, id DESC", guildId);
+    },
+
+    /** Only the settings passed are changed. */
+    configureGuild(guildId, input) {
       return tx(() => {
-        run(`INSERT INTO guilds (guild_id, channel_id, timezone, organiser_role_id) VALUES (?, ?, ?, ?)
-             ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id,
-               timezone = excluded.timezone, organiser_role_id = excluded.organiser_role_id`,
-        guildId, channelId, zone, organiserRoleId ?? null);
+        const old = guild(guildId);
+        const pick = (value, column, fallback) => (value !== undefined && value !== null ? value : old?.[column] ?? fallback);
+        const zone = checkTimezone(pick(input.timezone, 'timezone', 'UTC'));
+        const duration = pick(input.durationMin, 'duration_min', 150);
+        const limit = pick(input.suggestionLimit, 'suggestion_limit', 3);
+        if (!(duration >= 30 && duration <= 720)) throw new UserError('Duration must be 30 to 720 minutes.');
+        if (!(limit >= 1 && limit <= 10)) throw new UserError('The suggestion limit must be 1 to 10.');
+        const reminders = input.reminders == null ? old?.reminders ?? '1440,60,10' : parseReminders(input.reminders).join(',');
+        const role = input.organiserRoleId === undefined ? old?.organiser_role_id ?? null : input.organiserRoleId;
+        run(`INSERT INTO guilds (guild_id, channel_id, timezone, organiser_role_id, voice_channel_id, duration_min,
+               reminders, suggestion_limit, statuses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, timezone = excluded.timezone,
+               organiser_role_id = excluded.organiser_role_id, voice_channel_id = excluded.voice_channel_id,
+               duration_min = excluded.duration_min, reminders = excluded.reminders,
+               suggestion_limit = excluded.suggestion_limit, statuses = excluded.statuses`,
+        guildId, pick(input.channelId, 'channel_id'), zone, role, pick(input.voiceChannelId, 'voice_channel_id', null),
+        duration, reminders, limit, Number(pick(input.statuses, 'statuses', 1)));
+        // A newly chosen voice channel applies to the active night.
+        run(`UPDATE events SET discord_hash = NULL, discord_next_at = 0, discord_attempts = 0
+             WHERE guild_id = ? AND status IN (${ACTIVE_SQL})`, guildId);
         touch(guildId, 'dashboard');
         return guild(guildId);
       });
     },
 
-    activeEvent,
-
-    /** What the card shows: the active night, else the latest one. */
-    currentEvent(guildId) {
-      return activeEvent(guildId) ?? get('SELECT * FROM events WHERE guild_id = ? ORDER BY id DESC LIMIT 1', guildId);
-    },
-
-    pastEvents(guildId) {
-      return all(`SELECT * FROM events WHERE guild_id = ? AND status = 'archived' AND cancelled = 0
-        ORDER BY starts_at DESC, id DESC`, guildId);
-    },
-
     createEvent(guildId, userId, input) {
       return tx(() => {
         const settings = guild(guildId);
-        if (!settings) throw new UserError('Run `/movie-night` to set the bot up first.');
-        const active = activeEvent(guildId);
-        if (active && active.status !== 'announced') {
-          throw new UserError(`“${active.name}” is still active. Announce or cancel it first.`);
-        }
-        const f = eventFields(input, settings.timezone);
-        if (active) complete(active); // the announced night makes way for the next one
-        const { lastInsertRowid } = run(`INSERT INTO events
-          (guild_id, name, description, starts_at, closes_at, created_by, created_at, status)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 'suggestions')`,
-        guildId, f.name, f.description, f.startsAt, f.closesAt, userId, now());
-        const row = event(guildId, lastInsertRowid);
+        if (!settings) throw new UserError('Run `/movie-night-setup` first.');
+        if (activeEvent(guildId)) throw new UserError('A movie night is already active. Cancel it or wait for it to finish.');
+        const startsAt = timing(input, settings.timezone);
+        const { opensAt, closesAt } = plan(startsAt, now());
+        const { lastInsertRowid } = run(`INSERT INTO events (guild_id, name, starts_at, duration_min, opens_at,
+          closes_at, reminders_from, created_by, created_at) VALUES (?, 'Movie Night', ?, ?, ?, ?, ?, ?, ?)`,
+        guildId, startsAt, settings.duration_min, opensAt, closesAt, now(), userId, now());
+        const row = byId(lastInsertRowid);
         changed(row);
+        // A new night gets a fresh card at the bottom of the channel.
+        run("UPDATE messages SET hash = 'repost' WHERE key = ? AND message_id IS NOT NULL", `dashboard:${guildId}`);
         return row;
       });
     },
 
     editEvent(guildId, eventId, input) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), [...EDITABLE, 'closed', 'announced'],
-          'This movie night can no longer be edited.');
-        const f = eventFields(input, guild(guildId).timezone, row);
-        run('UPDATE events SET name = ?, description = ?, starts_at = ?, closes_at = ? WHERE id = ?',
-          f.name, f.description, f.startsAt, f.closesAt, row.id);
-        changed(row);
-        return event(guildId, eventId);
+        const row = inState(event(guildId, eventId), ACTIVE, 'This movie night can no longer be edited.');
+        const name = clean(input.name) || 'Movie Night';
+        if (name.length > 60) throw new UserError('Names can be at most 60 characters.');
+        const zone = guild(guildId).timezone;
+        const typed = clean(input.date) && clean(input.time) && parseWhen(`${input.date} ${input.time}`, zone, now(), 'Start');
+        const fields = { name };
+        if (typed !== row.starts_at) {
+          const startsAt = timing(input, zone);
+          const next = plan(startsAt, now());
+          Object.assign(fields, { starts_at: startsAt, reminders_from: now() });
+          if (SUGGESTING.includes(row.status)) Object.assign(fields, { opens_at: next.opensAt, closes_at: next.closesAt });
+          if (row.status === 'voting') fields.closes_at = next.closesAt;
+        }
+        setState(row, fields);
+        return byId(row.id);
       });
     },
 
-    openSuggestions(guildId, eventId) {
-      if (event(guildId, eventId).closes_at <= now()) {
-        throw new UserError('The voting deadline has passed. Edit the details first.');
-      }
-      move(guildId, eventId, ['draft'], 'suggestions', 'Suggestions can’t be opened right now.');
+    /** TMDB picks arrive (or don't): suggestions open either way. */
+    seed(eventId, picks, note = null) {
+      return tx(() => {
+        const row = byId(eventId);
+        if (!row || !SUGGESTING.includes(row.status)) return;
+        for (const pick of picks) {
+          try { insertMovie(row.id, pick, 'tmdb'); } catch (error) { if (!(error instanceof UserError)) throw error; }
+        }
+        const failed = !picks.length;
+        setState(row, {
+          status: 'collecting_suggestions',
+          note: failed ? note : null,
+          seeded: Number(!failed || row.seed_attempts >= 2),
+          seed_attempts: row.seed_attempts + 1,
+          seed_next_at: now() + 5 * 60_000,
+        });
+      });
     },
 
-    closeSuggestions(guildId, eventId) {
-      move(guildId, eventId, ['suggestions'], 'draft', 'Suggestions are not open.');
-    },
+    needingPicks: () => all(`SELECT * FROM events WHERE seeded = 0 AND seed_next_at <= ? AND (status = 'scheduled'
+      OR (status = 'collecting_suggestions' AND opens_at > ?))`, now(), now()),
+
+    /** TMDB ids from this server's last few nights. */
+    recentTmdbIds: (guildId) => new Set(all(`SELECT tmdb_id FROM movies WHERE tmdb_id IS NOT NULL AND event_id IN
+      (SELECT id FROM events WHERE guild_id = ? ORDER BY id DESC LIMIT 6)`, guildId).map((r) => r.tmdb_id)),
 
     openVoting(guildId, eventId) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), ['draft', 'suggestions'], 'Voting can’t be opened right now.');
-        if (row.closes_at <= now()) throw new UserError('The voting deadline has passed. Edit the details first.');
-        if (movies(row.id).length < 2) throw new UserError('Add at least 2 movies before opening voting.');
-        run("UPDATE events SET status = 'voting' WHERE id = ?", row.id);
-        changed(row);
-      });
-    },
-
-    reopenVoting(guildId, eventId, closes) {
-      return tx(() => {
-        const row = inState(event(guildId, eventId), ['closed'], 'Only closed voting can be reopened.');
-        if (hasMessage(`result:${row.id}`)) throw new UserError('The announcement is already being posted.');
-        const closesAt = parseWhen(closes, guild(guildId).timezone, now(), 'Voting closes');
-        if (closesAt <= now()) throw new UserError('Voting must close in the future.');
-        if (closesAt > row.starts_at) throw new UserError('Voting must close before the movie starts.');
-        run("UPDATE events SET status = 'voting', closes_at = ? WHERE id = ?", closesAt, row.id);
-        changed(row);
+        const row = inState(event(guildId, eventId), SUGGESTING, 'Voting can’t be opened right now.');
+        if (movies(row.id).length < 2) throw new UserError('At least 2 movies are needed to vote.');
+        startVoting(row);
       });
     },
 
     closeVoting(guildId, eventId) {
-      return tx(() => {
-        if (!closeVoting(event(guildId, eventId))) throw new UserError('Voting is not open.');
-      });
+      return tx(() => closeRound(inState(event(guildId, eventId), ['voting', 'runoff'], 'Voting is not open.')));
     },
-
-    /** Queues the public announcement, once. */
-    announce(guildId, eventId) {
-      return tx(() => {
-        const row = inState(event(guildId, eventId), ['closed'], 'Results can only be announced once, after voting closes.');
-        if (hasMessage(`result:${row.id}`)) throw new UserError('The announcement is already being posted.');
-        touch(guildId, 'result', row.id);
-        touch(guildId, 'dashboard');
-      });
-    },
-
-    announcementPending: (eventId) => hasMessage(`result:${eventId}`),
 
     cancelEvent(guildId, eventId) {
-      return tx(() => {
-        const row = inState(event(guildId, eventId), [...EDITABLE, 'closed'],
-          'This movie night can no longer be cancelled.');
-        run("UPDATE events SET status = 'cancelled', cancelled = 1 WHERE id = ?", row.id);
-        // An announcement that was never posted must not go out.
-        run('DELETE FROM messages WHERE key = ? AND message_id IS NULL AND sending = 0', `result:${row.id}`);
-        changed(row);
-      });
+      return tx(() => cancel(inState(event(guildId, eventId), ACTIVE, 'This movie night can no longer be cancelled.'), null));
     },
 
     completeEvent(guildId, eventId) {
-      return tx(() => complete(inState(event(guildId, eventId), ['announced'],
-        'Only an announced night can be marked completed.')));
+      return tx(() => setState(inState(event(guildId, eventId), ['winner_announced'],
+        'Only a night with a winner can be completed.'), { status: 'completed' }));
     },
 
-    /** Called by the publisher once the result message is really in Discord. */
-    markAnnounced(eventId) {
-      const row = get('SELECT * FROM events WHERE id = ?', eventId);
-      if (row?.status !== 'closed') return;
-      run("UPDATE events SET status = 'announced' WHERE id = ?", eventId);
-      touch(row.guild_id, 'dashboard');
-    },
-
-    /** Retries a pending announcement, or restores a deleted one. */
+    /** Restores a deleted announcement, or retries one Discord refused. */
     repostResult(guildId, eventId) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), ['closed', 'announced'], 'There is no announcement to send.');
-        if (!hasMessage(`result:${row.id}`)) throw new UserError('The results haven’t been announced yet.');
-        // sending stays set, so an uncertain earlier send is searched for first.
-        run('UPDATE messages SET sent = 0, hash = NULL, attempts = 0, next_attempt_at = 0 WHERE key = ?', `result:${row.id}`);
+        const row = inState(event(guildId, eventId), ['winner_announced', 'completed'], 'There is no announcement yet.');
+        run('UPDATE messages SET sent = 0, hash = NULL WHERE key = ?', `result:${row.id}`);
         touch(guildId, 'result', row.id);
       });
     },
 
     addMovies(guildId, eventId, text) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), EDITABLE, 'Movies can’t be changed any more.');
+        const row = inState(event(guildId, eventId), SUGGESTING.concat('voting'), 'Movies can’t be added any more.');
         const lines = String(text).split('\n').filter((line) => line.trim());
         if (!lines.length) throw new UserError('Type at least one movie title.');
         const added = [];
@@ -344,7 +389,7 @@ function createStore(db, { now = () => Date.now() } = {}) {
         for (const line of lines) {
           try {
             const item = parseMovieLine(line);
-            insertMovie(row.id, item);
+            insertMovie(row.id, item, 'organiser');
             added.push(item.title);
           } catch (error) {
             if (!(error instanceof UserError)) throw error;
@@ -361,7 +406,7 @@ function createStore(db, { now = () => Date.now() } = {}) {
         const row = inState(event(guildId, eventId), EDITABLE, 'Movies can’t be changed any more.');
         movie(row.id, movieId);
         const item = parseMovie(input);
-        assertNewTitle(row.id, item, Number(movieId));
+        if (findDuplicate(row.id, item, Number(movieId))) throw new UserError(`“${item.title}” is already on the list.`);
         run('UPDATE movies SET title = ?, year = ?, link = ? WHERE id = ?', item.title, item.year, item.link, movieId);
         changed(row);
       });
@@ -370,59 +415,68 @@ function createStore(db, { now = () => Date.now() } = {}) {
     removeMovie(guildId, eventId, movieId) {
       return tx(() => {
         const row = inState(event(guildId, eventId), EDITABLE, 'Movies can’t be changed any more.');
-        movie(row.id, movieId);
-        if (row.status === 'voting' && movies(row.id).length <= 2) {
-          throw new UserError('Voting needs at least 2 movies. Add another before removing this one.');
+        const target = movie(row.id, movieId);
+        const inPlay = row.status === 'runoff' ? results(row.id, 'runoff').rows.length : movies(row.id).length;
+        if (['voting', 'runoff'].includes(row.status) && (row.status === 'voting' || target.in_runoff) && inPlay <= 2) {
+          throw new UserError('Voting needs at least 2 movies.');
         }
         run('DELETE FROM movies WHERE id = ?', movieId);
         changed(row);
       });
     },
 
-    suggest(guildId, eventId, userId, input) {
+    /** How many more this member may suggest, checking that suggestions are open. */
+    checkCanSuggest(guildId, eventId, userId) {
+      const row = inState(event(guildId, eventId), SUGGESTING, 'Suggestions are closed.');
+      if (row.opens_at <= now() && movies(row.id).length >= 2) throw new UserError('Suggestions are closed.');
+      const limit = guild(guildId).suggestion_limit;
+      const mine = movies(row.id).filter((m) => m.suggested_by === userId).length;
+      if (mine >= limit) throw new UserError(`You can suggest up to ${limit} movies per night.`);
+      return limit - mine;
+    },
+
+    suggest(guildId, eventId, userId, item) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), ['suggestions'], 'Suggestions are closed.');
-        if (row.closes_at <= now()) throw new UserError('Suggestions are closed.');
-        const item = parseMovie(input);
-        const mine = movies(row.id).filter((m) => m.suggested_by === userId).length;
-        if (mine >= LIMITS.suggestionsPerMember) {
-          throw new UserError(`You can suggest up to ${LIMITS.suggestionsPerMember} movies per night.`);
-        }
-        insertMovie(row.id, item, userId);
-        changed(row);
+        this.checkCanSuggest(guildId, eventId, userId);
+        insertMovie(eventId, item, 'member', userId);
+        changed(event(guildId, eventId));
         return item;
       });
     },
 
     vote(guildId, eventId, userId, movieId) {
       return tx(() => {
-        const row = inState(event(guildId, eventId), ['voting'], 'Voting is not open for this movie night.');
-        if (row.closes_at <= now()) throw new UserError('Voting has just closed.');
+        const row = inState(event(guildId, eventId), ['voting', 'runoff'], 'Voting is not open for this movie night.');
+        const runoff = row.status === 'runoff';
+        if ((runoff ? row.runoff_ends_at : row.closes_at) <= now()) throw new UserError('Voting has just closed.');
         const choice = movie(row.id, movieId);
-        const previous = get('SELECT movie_id FROM votes WHERE event_id = ? AND user_id = ?', row.id, userId);
-        run(`INSERT INTO votes (event_id, user_id, movie_id) VALUES (?, ?, ?)
+        if (runoff && !choice.in_runoff) throw new UserError('That movie isn’t part of the tie-breaker.');
+        const table = runoff ? 'runoff_votes' : 'votes';
+        const previous = get(`SELECT movie_id FROM ${table} WHERE event_id = ? AND user_id = ?`, row.id, userId);
+        run(`INSERT INTO ${table} (event_id, user_id, movie_id) VALUES (?, ?, ?)
              ON CONFLICT(event_id, user_id) DO UPDATE SET movie_id = excluded.movie_id`, row.id, userId, choice.id);
         if (previous?.movie_id !== choice.id) touchSoon(guildId);
         return { movie: choice, changed: Boolean(previous) };
       });
     },
 
-    myVote(eventId, userId) {
-      return get('SELECT movie_id FROM votes WHERE event_id = ? AND user_id = ?', eventId, userId)?.movie_id;
+    myVote(row, userId) {
+      const table = row.status === 'runoff' ? 'runoff_votes' : 'votes';
+      return get(`SELECT movie_id FROM ${table} WHERE event_id = ? AND user_id = ?`, row.id, userId)?.movie_id;
     },
 
-    voterCount(eventId) {
-      return get('SELECT COUNT(*) AS n FROM votes WHERE event_id = ?', eventId).n;
-    },
-
-    /** Time-based transitions. Safe to run as often as you like. */
+    /** Time-based transitions and reminders. Safe to run as often as you like. */
     tick() {
       tx(() => {
-        all("SELECT * FROM events WHERE status = 'voting' AND closes_at <= ?", now()).forEach(closeVoting);
-        all("SELECT * FROM events WHERE status = 'announced' AND starts_at <= ?", now() - COMPLETE_AFTER).forEach(complete);
+        for (const { id } of all(`SELECT id FROM events WHERE status IN (${ACTIVE_SQL})`)) {
+          for (let i = 0; i < 4 && step(byId(id)); i += 1);
+          queueReminders(byId(id));
+        }
       });
     },
   };
 }
 
-module.exports = { createStore, parseMovie, parseMovieLine, titleKey, LIMITS, EDITABLE, ACTIVE };
+module.exports = {
+  createStore, parseMovie, parseMovieLine, parseReminders, titleKey, LIMITS, EDITABLE, ACTIVE, SUGGESTING,
+};

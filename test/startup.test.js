@@ -20,7 +20,7 @@ function fakeClient() {
   const registered = [];
   const client = Object.assign(new EventEmitter(), discord.client, {
     application: { commands: { set: async (list, guildId) => registered.push([list.map((c) => c.name), guildId]) } },
-    guilds: { cache: new Map([[GUILD, {}]]) },
+    guilds: { fetch: discord.client.guilds.fetch, cache: new Map([[GUILD, {}]]) },
   });
   return { client, discord, registered };
 }
@@ -37,10 +37,10 @@ test('npm start runs src/index.js, which loads and checks its configuration', ()
 test('global registration replaces old server commands; dev mode stays in one server', async () => {
   const global = fakeClient();
   await registerCommands(global.client, null, quiet);
-  assert.deepEqual(global.registered, [[['movie-night'], undefined], [[], GUILD]]);
+  assert.deepEqual(global.registered, [[['movie-night', 'movie-night-setup'], undefined], [[], GUILD]]);
   const dev = fakeClient();
   await registerCommands(dev.client, 'dev', quiet);
-  assert.deepEqual(dev.registered, [[['movie-night'], 'dev']]);
+  assert.deepEqual(dev.registered, [[['movie-night', 'movie-night-setup'], 'dev']]);
 });
 
 test('ready publishes the card, restart restores a deleted one, deletions are handled', async (context) => {
@@ -87,7 +87,7 @@ test('the old bot’s database is left alone and a new one is used beside it', (
   for (let start = 0; start < 2; start += 1) {
     const db = openDatabase(file, quiet);
     assert.equal(db.name, path.join(dir, 'movie-nights-v2.sqlite'));
-    assert.equal(db.pragma('user_version', { simple: true }), 2);
+    assert.equal(db.pragma('user_version', { simple: true }), 3);
     db.close();
   }
   const untouched = new Database(file, { readonly: true });

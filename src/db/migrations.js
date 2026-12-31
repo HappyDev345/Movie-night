@@ -92,4 +92,113 @@ module.exports = [
 
   DELETE FROM messages WHERE kind = 'card';
   `,
+  // 3: fully automatic lifecycle. Tables with CHECK constraints are rebuilt;
+  // migrate() turns foreign keys off meanwhile so nothing cascades.
+  `
+  ALTER TABLE guilds ADD COLUMN voice_channel_id TEXT;
+  ALTER TABLE guilds ADD COLUMN duration_min INTEGER NOT NULL DEFAULT 150;
+  ALTER TABLE guilds ADD COLUMN reminders TEXT NOT NULL DEFAULT '1440,60,10';
+  ALTER TABLE guilds ADD COLUMN suggestion_limit INTEGER NOT NULL DEFAULT 3;
+  ALTER TABLE guilds ADD COLUMN statuses INTEGER NOT NULL DEFAULT 1;
+
+  CREATE TABLE events_new (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id           TEXT NOT NULL REFERENCES guilds(guild_id) ON DELETE CASCADE,
+    name               TEXT NOT NULL,
+    description        TEXT NOT NULL DEFAULT '',
+    starts_at          INTEGER NOT NULL,
+    duration_min       INTEGER NOT NULL DEFAULT 150,
+    opens_at           INTEGER NOT NULL,
+    closes_at          INTEGER NOT NULL,
+    runoff_ends_at     INTEGER,
+    status             TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN
+      ('scheduled','collecting_suggestions','voting','runoff','winner_announced','completed','cancelled')),
+    note               TEXT,
+    winner_movie_id    INTEGER,
+    decided_by         TEXT,
+    reminders_from     INTEGER NOT NULL DEFAULT 0,
+    seed_attempts      INTEGER NOT NULL DEFAULT 0,
+    seed_next_at       INTEGER NOT NULL DEFAULT 0,
+    seeded             INTEGER NOT NULL DEFAULT 0,
+    discord_event_id   TEXT,
+    discord_hash       TEXT,
+    discord_attempts   INTEGER NOT NULL DEFAULT 0,
+    discord_next_at    INTEGER NOT NULL DEFAULT 0,
+    discord_error      TEXT,
+    created_by         TEXT NOT NULL,
+    created_at         INTEGER NOT NULL
+  );
+  INSERT INTO events_new (id, guild_id, name, description, starts_at, opens_at, closes_at, status,
+      reminders_from, seeded, created_by, created_at)
+    SELECT id, guild_id, name, description, starts_at,
+      MIN(starts_at - 172800000, closes_at - 3600000), closes_at,
+      CASE WHEN status IN ('draft','suggestions') THEN 'collecting_suggestions'
+           WHEN status IN ('voting','closed') THEN 'voting'
+           WHEN status = 'announced' THEN 'winner_announced'
+           WHEN status = 'archived' AND cancelled = 0 THEN 'completed'
+           ELSE 'cancelled' END,
+      CAST(strftime('%s','now') AS INTEGER) * 1000, 1, created_by, created_at
+    FROM events;
+  DROP TABLE events;
+  ALTER TABLE events_new RENAME TO events;
+  CREATE INDEX events_guild ON events(guild_id, status, starts_at);
+  CREATE UNIQUE INDEX events_one_active ON events(guild_id)
+    WHERE status IN ('scheduled','collecting_suggestions','voting','runoff','winner_announced');
+
+  ALTER TABLE movies ADD COLUMN source TEXT NOT NULL DEFAULT 'organiser';
+  ALTER TABLE movies ADD COLUMN tmdb_id INTEGER;
+  ALTER TABLE movies ADD COLUMN overview TEXT;
+  ALTER TABLE movies ADD COLUMN poster_url TEXT;
+  ALTER TABLE movies ADD COLUMN rating REAL;
+  ALTER TABLE movies ADD COLUMN in_runoff INTEGER NOT NULL DEFAULT 0;
+  UPDATE movies SET source = 'member' WHERE suggested_by IS NOT NULL;
+  CREATE UNIQUE INDEX movies_tmdb ON movies(event_id, tmdb_id) WHERE tmdb_id IS NOT NULL;
+
+  UPDATE events SET decided_by = 'vote', winner_movie_id =
+    (SELECT m.id FROM movies m LEFT JOIN votes v ON v.movie_id = m.id WHERE m.event_id = events.id
+      GROUP BY m.id ORDER BY COUNT(v.user_id) DESC, m.id LIMIT 1)
+    WHERE status IN ('winner_announced','completed');
+
+  CREATE TABLE runoff_votes (
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id  TEXT NOT NULL,
+    movie_id INTEGER NOT NULL,
+    PRIMARY KEY (event_id, user_id),
+    FOREIGN KEY (event_id, movie_id) REFERENCES movies(event_id, id) ON DELETE CASCADE
+  );
+
+  -- Audit trail of every tie and how it was settled.
+  CREATE TABLE ties (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id   INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    round      TEXT NOT NULL,
+    movie_ids  TEXT NOT NULL,
+    winner_id  INTEGER,
+    method     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE tmdb_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+
+  CREATE TABLE messages_new (
+    key             TEXT PRIMARY KEY,
+    guild_id        TEXT NOT NULL REFERENCES guilds(guild_id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,
+    event_id        INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    channel_id      TEXT,
+    message_id      TEXT,
+    wanted          INTEGER NOT NULL DEFAULT 1,
+    sent            INTEGER NOT NULL DEFAULT 0,
+    sending         INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    hash            TEXT,
+    published_at    INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT INTO messages_new SELECT key, guild_id, kind, event_id, channel_id, message_id, wanted, sent,
+    sending, attempts, next_attempt_at, last_error, hash, published_at FROM messages;
+  DROP TABLE messages;
+  ALTER TABLE messages_new RENAME TO messages;
+  `,
 ];

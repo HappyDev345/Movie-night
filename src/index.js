@@ -13,8 +13,9 @@ function main() {
   const config = loadConfig();
   const db = openDatabase(config.databasePath);
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
-    partials: [Partials.Message], // so deletions of old messages are still reported
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildScheduledEvents],
+    // So deletions of things created before a restart are still reported.
+    partials: [Partials.Message, Partials.GuildScheduledEvent],
   });
   const bot = createBot({ client, db, config });
 

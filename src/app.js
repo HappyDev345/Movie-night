@@ -1,19 +1,65 @@
 'use strict';
 const { createStore } = require('./core/store');
+const { createTmdb } = require('./tmdb');
 const { createPublisher } = require('./discord/publisher');
 const { createRender } = require('./discord/render');
 const { createRouter } = require('./discord/router');
+const { createScheduledEvents } = require('./discord/scheduledEvents');
+const { createPresence } = require('./discord/presence');
 
-/** Wires the parts together. Tests call this with a fake client and clock. */
-function createApp({ db, client, config, now, log = console }) {
-  const store = createStore(db, { now });
+const NO_PICKS = 'Couldn’t fetch movie picks from TMDB just now. Suggest your own!';
+
+/** Wires the parts together. Tests call this with fake clients and a fake clock. */
+function createApp({ db, client, config, now, random, fetch, log = console }) {
+  const store = createStore(db, { now, random });
+  const tmdb = createTmdb({ token: config.tmdbToken, db, now: store.now, fetch });
   const publisher = createPublisher({ store, client, render: createRender(store), log });
-  const handle = createRouter({ store, publisher, config, log });
+  const events = createScheduledEvents({ store, client, log });
+  const presence = createPresence({ store, client, log });
+  let seeding = Promise.resolve();
+
+  /** Fills new nights with TMDB picks. Never blocks a night from going ahead. */
+  function seed() {
+    seeding = seeding.then(async () => {
+      for (const row of store.needingPicks()) {
+        let picks = [];
+        let note = tmdb.enabled ? NO_PICKS : 'Suggest the movies you want to watch!';
+        if (tmdb.enabled) {
+          try {
+            picks = await tmdb.picks(store.recentTmdbIds(row.guild_id));
+          } catch (error) {
+            log.error('TMDB picks failed:', error.message);
+          }
+        }
+        if (picks.length) note = null;
+        store.seed(row.id, picks, note);
+      }
+    }).catch((error) => log.error('Fetching movie picks failed:', error));
+    return seeding;
+  }
+
+  /** Everything that happens without anyone pressing a button. */
+  async function automate(guildId) {
+    store.tick();
+    await seed();
+    store.tick();
+    await publisher.flush(guildId);
+    await events.sync(guildId);
+    await publisher.flush(guildId);
+  }
+
   async function heartbeat() {
     store.tick();
+    await seed();
+    store.tick();
     await publisher.flushAll();
+    await events.syncAll();
+    await publisher.flushAll();
+    presence.update();
   }
-  return { store, publisher, handle, heartbeat };
+
+  const handle = createRouter({ store, publisher, tmdb, automate, config, log });
+  return { store, tmdb, publisher, events, presence, handle, automate, heartbeat };
 }
 
 module.exports = { createApp };

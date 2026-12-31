@@ -1,133 +1,164 @@
 'use strict';
 const assert = require('node:assert/strict');
-const { mkdtempSync, rmSync } = require('node:fs');
+const { mkdtempSync, rmSync, existsSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { setup, textOf, idsOf, GUILD } = require('./helpers');
+const Database = require('better-sqlite3');
+const { openDatabase } = require('../src/db/index');
+const migrations = require('../src/db/migrations');
+const { migrate } = require('../src/db/index');
+const { setup, textOf, idsOf, GUILD, HOUR } = require('./helpers');
 
-const results = (t) => t.channel.all().filter((m) => /Movie night results/.test(textOf(m)));
-const later = async (t, ms = 3600_000) => { t.clock.now += ms; await t.heartbeat(); };
-
-test('restart: missed deadline is handled and nothing is duplicated', async (context) => {
+const winners = (t) => t.posts(/We have a winner!/);
+const tempDir = (context) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'mn-'));
   context.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'db.sqlite');
-  const first = setup({ file });
-  const n = first.night();
-  first.store.vote(GUILD, n.id, 'a', n.movies[0]);
-  await first.heartbeat();
-  first.db.close();
+  return dir;
+};
 
-  first.clock.now += 30 * 3600_000 * 4;
-  // the deadline passed while the bot was off
-  const second = setup({ file, discord: first.discord, clock: first.clock, configure: false });
-  second.publisher.verify();
-  await second.heartbeat();
-  await second.heartbeat();
-  assert.equal(second.store.event(GUILD, n.id).status, 'closed');
-  assert.equal(second.channel.all().length, 1);
-  assert.match(textOf(second.channel.all()[0]), /Winner/);
-  second.db.close();
+test('restarting in every state recovers without duplicates', async (context) => {
+  const file = path.join(tempDir(context), 'db.sqlite');
+  let t = setup({ file });
+  const { id } = t.store.createEvent(GUILD, 'a', { date: '2027-01-08', time: '19:00' });
+  const restart = async (now) => {
+    t.db.close();
+    t.clock.now = now ?? t.clock.now;
+    t = setup({ file, discord: t.discord, clock: t.clock, configure: false });
+    t.publisher.verify();
+    t.events.verify();
+    await t.heartbeat();
+    await t.heartbeat();
+  };
+  await restart(); // still 'scheduled'
+  assert.equal(t.event(id).status, 'collecting_suggestions');
+  t.store.addMovies(GUILD, id, 'Heat\nJaws');
+  await restart(t.event(id).opens_at);
+  assert.equal(t.event(id).status, 'voting');
+  await restart(t.event(id).closes_at);
+  assert.equal(t.event(id).status, 'runoff');
+  await restart(t.event(id).runoff_ends_at);
+  await restart();
+  assert.equal(t.event(id).status, 'winner_announced');
+  await restart(t.event(id).starts_at - HOUR);
+  await restart();
+  assert.equal(winners(t).length, 1);
+  assert.equal(t.posts(/reminder/).length, 2, 'the 24 hour and 1 hour reminders, once each');
+  assert.equal(t.posts(/Voting is open!/).length, 1);
+  assert.equal(t.discord.calls.create, 1);
+  await restart(t.event(id).starts_at + 6 * HOUR);
+  assert.equal(t.event(id).status, 'completed');
+  t.db.close();
 });
 
-test('a failed announcement is retried with backoff and shown to organisers', async () => {
-  const t = setup();
-  const n = t.night();
-  await t.heartbeat();
-  t.discord.control.failSends = 1;
-  t.store.closeVoting(GUILD, n.id);
-  t.store.announce(GUILD, n.id);
-  await t.heartbeat();
-  assert.equal(results(t).length, 0);
-  assert.equal(t.store.event(GUILD, n.id).status, 'closed');
-  assert.match((await t.admin('mn:panel')).text, /Missing Access/);
-  await later(t);
-  assert.equal(results(t).length, 1);
-  assert.equal(t.store.event(GUILD, n.id).status, 'announced');
+test('failed and unanswered posts do not duplicate the announcement', async () => {
+  for (const fault of ['failSends', 'loseResponses']) {
+    const t = setup();
+    const n = await t.night();
+    await t.at(t.event(n.id).opens_at);
+    t.store.vote(GUILD, n.id, 'a', n.movies[0]);
+    t.discord.control[fault] = 1;
+    await t.at(t.event(n.id).closes_at);
+    await t.at(t.clock.now + HOUR);
+    assert.equal(winners(t).length, 1, fault);
+  }
 });
 
-test('a lost response does not cause a second announcement', async () => {
+test('a deleted card comes back; a new night gets a fresh one', async () => {
   const t = setup();
-  const n = t.night();
-  await t.heartbeat();
-  t.discord.control.loseResponses = 1;
-  t.store.closeVoting(GUILD, n.id);
-  t.store.announce(GUILD, n.id);
-  await t.heartbeat();
-  await later(t);
-  assert.equal(results(t).length, 1);
-  assert.equal(t.store.event(GUILD, n.id).status, 'announced');
-});
-
-test('concurrent flushes and repeated setup make one of each message', async () => {
-  const t = setup();
-  t.night();
-  await Promise.all([t.heartbeat(), t.heartbeat(), t.publisher.flush(GUILD)]);
-  t.store.configureGuild(GUILD, { channelId: 'channel-1', timezone: 'UTC' });
-  await t.heartbeat();
-  assert.equal(t.channel.all().length, 1);
-});
-
-test('deleted messages: the card returns, results stay deleted until resent', async () => {
-  const t = setup();
-  const n = t.night();
-  t.store.closeVoting(GUILD, n.id);
-  t.store.announce(GUILD, n.id);
-  await t.heartbeat();
-  const [dash] = t.channel.all().filter((m) => idsOf(m).includes('mn:panel'));
-  t.channel.remove(dash.id);
-  await t.publisher.messageDeleted(dash.id);
+  const n = await t.night();
+  const first = t.card();
+  t.channel.remove(first.id);
+  await t.publisher.messageDeleted(first.id);
+  const second = t.card();
+  assert.notEqual(second.id, first.id);
+  t.store.cancelEvent(GUILD, n.id);
+  await t.automate(GUILD);
+  assert.equal(t.card().id, second.id, 'edited in place');
+  await t.night({ date: '2027-01-20' });
+  assert.notEqual(t.card().id, second.id);
   assert.equal(t.channel.all().filter((m) => idsOf(m).includes('mn:panel')).length, 1);
-
-  const [result] = results(t);
-  t.channel.remove(result.id);
-  t.store.editEvent(GUILD, n.id, { name: 'Renamed', starts: '2027-01-08 19:00' });
-  await t.heartbeat();
-  assert.equal(results(t).length, 0);
-  await t.admin(`mn:repost:${n.id}`);
-  assert.equal(results(t).length, 1);
 });
 
-test('moving the dashboard channel does not leave a copy behind', async () => {
+test('Discord event failures are retried and reported; deletions are repaired', async () => {
   const t = setup();
-  t.night();
+  t.discord.control.failEvents = 1;
+  const n = await t.night();
+  assert.equal(t.event(n.id).status, 'collecting_suggestions', 'the night goes ahead anyway');
+  assert.match((await t.admin('mn:panel')).text, /Discord event failed/);
+  await t.at(t.clock.now + 60_000);
+  const eventId = t.event(n.id).discord_event_id;
+  assert.ok(eventId);
+  t.discord.scheduled.delete(eventId);
+  await t.events.deleted(eventId);
+  assert.notEqual(t.event(n.id).discord_event_id, eventId);
+  assert.equal(t.discord.scheduled.size, 1);
+  t.store.cancelEvent(GUILD, n.id);
+  await t.automate(GUILD);
+  assert.equal([...t.discord.scheduled.values()][0].status, 4, 'cancelled');
+});
+
+test('TMDB being down never blocks a night, and picks are retried', async () => {
+  const t = setup({ token: 'key' });
+  t.tmdbApi.down = true;
+  const n = await t.night({ movies: null });
+  assert.equal(t.event(n.id).status, 'collecting_suggestions');
+  assert.match(textOf(t.card()), /Couldn’t fetch movie picks/);
+  await t.press(`mn:savesuggest:${n.id}`, { fields: { title: 'Heat' } });
+  t.tmdbApi.down = false;
+  await t.at(t.clock.now + 6 * 60_000);
+  assert.equal(t.store.movies(n.id).length, 6);
+  assert.doesNotMatch(textOf(t.card()), /Couldn’t fetch/);
+});
+
+test('TMDB picks skip adult and recent films, and are cached', async () => {
+  const t = setup({ token: 'key' });
+  const first = await t.tmdb.picks();
+  assert.equal(first.length, 5);
+  assert.ok(first.every((m) => m.title !== 'Grown Ups Only' && m.posterUrl));
+  const next = await t.tmdb.picks(new Set(first.map((m) => m.tmdbId)));
+  assert.equal(next.filter((m) => !first.some((f) => f.tmdbId === m.tmdbId)).length, 2);
+  const before = t.tmdbApi.requests.length;
+  await t.tmdb.search('alpha');
+  await t.tmdb.search('alpha');
+  assert.equal(t.tmdbApi.requests.length, before + 1);
+});
+
+test('statuses rotate, show live details and stay generic across servers', async () => {
+  const t = setup();
   await t.heartbeat();
-  t.store.configureGuild(GUILD, { channelId: 'channel-2', timezone: 'UTC' });
-  await t.heartbeat();
-  assert.equal(t.channel.all().length, 0);
-  assert.equal(t.discord.channel('channel-2').all().length, 1);
+  assert.match(t.discord.presence.at(-1), /movie night|watch/i);
+  const n = await t.night();
+  await t.at(t.event(n.id).opens_at);
+  t.store.vote(GUILD, n.id, 'a', n.movies[0]);
+  const seen = [];
+  for (let i = 0; i < 3; i += 1) { await t.at(t.clock.now + 4 * 60_000); seen.push(t.discord.presence.at(-1)); }
+  assert.ok(seen.includes('1 person has voted'), seen.join());
+  t.store.configureGuild('222222222222222222', { channelId: 'c2', timezone: 'UTC' });
+  await t.at(t.clock.now + 4 * 60_000);
+  assert.doesNotMatch(t.discord.presence.at(-1), /voted|Voting/);
 });
 
 test('large nights stay within Discord limits', async () => {
   const t = setup();
   const long = (i) => `${'_*'.repeat(40)} ${i}`;
-  const n = t.night({ movies: Array.from({ length: 100 }, (_, i) => `${long(i)} (2000) https://example.com/${'a'.repeat(160)}`).join('\n') });
+  const n = await t.night({ movies: Array.from({ length: 100 }, (_, i) => `${long(i)} (2000) https://example.com/${'a'.repeat(160)}`).join('\n') });
   assert.equal(n.movies.length, 100);
-  await t.heartbeat();
-  n.movies.forEach((movie, i) => t.store.vote(GUILD, n.id, `u${i}`, movie));
-  const pages = [
-    await t.press(`mn:vote:${n.id}`), await t.press(`mn:ballot:${n.id}:3`), await t.press(`mn:view:${n.id}:9`),
-    await t.admin('mn:panel'), await t.admin(`mn:movies:${n.id}:3`), await t.admin(`mn:stats:${n.id}`),
-  ];
-  t.store.closeVoting(GUILD, n.id);
-  t.store.announce(GUILD, n.id);
-  await t.heartbeat();
-  pages.push(await t.press(`mn:results:${n.id}:9`), await t.press(`mn:view:${n.id}:0`));
+  const pages = [await t.press(`mn:view:${n.id}:19`), await t.admin('mn:panel'), await t.admin(`mn:movies:${n.id}:3`)];
+  await t.at(t.event(n.id).opens_at);
+  pages.push(await t.press(`mn:vote:${n.id}`), await t.press(`mn:ballot:${n.id}:3`), await t.press(`mn:results:${n.id}:9`));
+  await t.at(t.event(n.id).closes_at);
+  await t.at(t.event(n.id).runoff_ends_at);
+  pages.push(await t.press(`mn:view:${n.id}:0`), await t.admin(`mn:stats:${n.id}`), await t.press('mn:past:0'));
   for (const out of pages) assert.equal(out.replies.length, 1);
   assert.deepEqual(t.errors, []);
 });
 
-test('a refused result follows the organiser to a working channel', async () => {
-  const t = setup();
-  const n = t.night();
-  await t.heartbeat();
-  t.discord.control.refuse = 'channel-1';
-  t.store.closeVoting(GUILD, n.id);
-  t.store.announce(GUILD, n.id);
-  await t.heartbeat();
-  t.store.configureGuild(GUILD, { channelId: 'channel-2', timezone: 'UTC' });
-  await t.admin(`mn:repost:${n.id}`);
-  assert.equal(t.discord.channel('channel-2').all().filter((m) => /Movie night results/.test(textOf(m))).length, 1);
-  assert.equal(t.store.event(GUILD, n.id).status, 'announced');
+test('the database is copied before an upgrade', (context) => {
+  const file = path.join(tempDir(context), 'db.sqlite');
+  const old = new Database(file);
+  migrate(old, migrations.slice(0, 2));
+  old.close();
+  openDatabase(file, { warn() {} }).close();
+  assert.ok(existsSync(`${file}.backup-v2`));
 });
