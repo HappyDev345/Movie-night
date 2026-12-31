@@ -1,4 +1,4 @@
-# 🍿 Movie Night (rebuild)
+# 🍿 Movie Night
 
 A Discord bot that runs movie nights from one persistent event card. Members click buttons and pick from menus. Organisers use **Admin Controls** on the same card.
 
@@ -20,22 +20,30 @@ A Discord bot that runs movie nights from one persistent event card. Members cli
 
 ## Install
 
+From the repository folder (the one containing `package.json`):
+
 ```sh
-cd rebuild
 npm install
 copy .env.example .env     # macOS/Linux: cp .env.example .env
 ```
 
-## Discord setup
+Put your bot token in `.env`, then run `npm start`.
 
-**To compare with the old bot, create a second Discord application.** Both use `/movie-night`, so sharing one application makes each bot overwrite the other's command.
+## Upgrading from the first version
+
+- Replace your old `.env` with a copy of `.env.example` and add your token. `DISCORD_CLIENT_ID` and `DISCORD_GUILD_ID` are no longer used.
+- Old events and votes are not imported. If `DATABASE_PATH` still points at the old database, it is left untouched and a `-v2` file is created beside it.
+- Old server-only commands are removed at startup (unless `DEV_GUILD_ID` is set).
+- Run `/movie-night setup` once to post the event card.
+
+## Discord setup
 
 1. In the [Developer Portal](https://discord.com/developers/applications), create an application, open **Bot** and copy the token.
 2. Under **OAuth2 → URL Generator**, tick the `bot` and `applications.commands` scopes.
 3. Tick these permissions: **View Channels, Send Messages, Embed Links, Read Message History**.
 4. Open the generated link and add the bot to your server.
 
-No privileged intents are needed. The bot uses `Guilds` and `GuildMessages` (to notice deleted messages). The old bot's artwork in `../assets/` can be uploaded here too.
+No privileged intents are needed. The bot uses `Guilds` and `GuildMessages` (to notice deleted messages). The artwork in `assets/` can be used as the bot's avatar and banner.
 
 ## Environment variables
 
@@ -44,9 +52,9 @@ No privileged intents are needed. The bot uses `Guilds` and `GuildMessages` (to 
 | `DISCORD_TOKEN` | Yes | Bot token. Keep it private. |
 | `DEV_GUILD_ID` | No | Registers the command in one server only, where it appears immediately. |
 | `DEFAULT_TIMEZONE` | No | Used at first setup. Default `Australia/Sydney`. |
-| `DATABASE_PATH` | No | Relative to `rebuild/`. Default `data/movie-night.sqlite`. |
+| `DATABASE_PATH` | No | Relative to the repository folder. Default `data/movie-night.sqlite`. |
 
-If you switch from `DEV_GUILD_ID` to global registration, the test server may list the command twice until the server-specific one is removed.
+Global registration (the default) also clears leftover server-only commands. If you switch to `DEV_GUILD_ID` after registering globally, the command appears twice; `node clear-commands.js` removes all commands, and the next start registers them again.
 
 ## Run and test
 
@@ -55,7 +63,7 @@ npm start
 npm test      # no Discord account or token needed
 ```
 
-Run only one copy of the bot per database.
+Run only one copy of the bot per database. The card is re-checked at every start and recreated if it is missing.
 
 ## Commands
 
@@ -94,7 +102,8 @@ Press 💡 **Suggest a movie** while suggestions are open, and 🗳️ **Vote** 
 
 ```
 src/
-  index.js            connects to Discord, runs the 15-second scheduler
+  index.js            startup: config, database, Discord client
+  bot.js              events, command registration, 15-second scheduler
   app.js              wires the parts together
   config.js
   core/               rules with no Discord code: store.js, time.js, errors.js

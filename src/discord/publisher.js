@@ -143,7 +143,8 @@ function createPublisher({ store, client, render, log = console }) {
     },
     /** At startup: re-check the card and recreate it if it was deleted while offline. */
     verify() {
-      db.prepare("UPDATE messages SET sent = 0, attempts = 0, next_attempt_at = 0 WHERE kind = 'dashboard'").run();
+      // A new revision, so Discord can't mistake a replacement for the original send.
+      db.prepare("UPDATE messages SET wanted = wanted + 1, attempts = 0, next_attempt_at = 0 WHERE kind = 'dashboard'").run();
     },
     async messageDeleted(messageId) {
       const row = db.prepare("SELECT * FROM messages WHERE message_id = ? AND kind != 'result'").get(messageId);
