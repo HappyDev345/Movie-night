@@ -1,73 +1,125 @@
-# Movie Night Discord Bot
+# 🍿 Movie Night (rebuild)
 
-A Discord bot for scheduling movie nights, collecting votes, and keeping a live countdown in a server channel.
+A Discord bot that runs movie nights from one persistent event card. Members click buttons and pick from menus. Organisers use **Admin Controls** on the same card.
+
+## Features
+
+- One event card per server, showing the active movie night
+- One active night at a time
+- Everyone can suggest movies (up to 3 each), which go straight onto the list
+- Live public totals, percentages and progress bars, without showing who voted for what
+- Voting closes automatically or by hand; results are announced only when an organiser says so
+- Ties shown as ties
+- Several servers, each with its own channel, timezone and data
+- Survives restarts, missed deadlines, deleted messages and failed posts
 
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 22 or newer
 - A Discord application and bot token
-- A Discord server where you can install the bot
 
-## Setup
+## Install
 
-1. Install dependencies:
+```sh
+cd rebuild
+npm install
+copy .env.example .env     # macOS/Linux: cp .env.example .env
+```
 
-   ```sh
-   npm install
-   ```
+## Discord setup
 
-2. Copy `.env.example` to `.env` and set:
-   - `DISCORD_TOKEN`: bot token from the Discord Developer Portal
-   - `DISCORD_CLIENT_ID`: application ID
-   - `DISCORD_GUILD_ID`: server ID where commands should be registered
-   - `DATABASE_PATH` (optional): SQLite file path; defaults to `./data/movie-nights.sqlite`
+**To compare with the old bot, create a second Discord application.** Both use `/movie-night`, so sharing one application makes each bot overwrite the other's command.
 
-3. Invite the bot to your server with the `bot` and `applications.commands` OAuth scopes. It needs permission to view and send messages in the chosen countdown channel and to read message history so it can update the existing countdown after restarts. Grant `Attach Files` there if you want large tie announcements to include their full winner list.
+1. In the [Developer Portal](https://discord.com/developers/applications), create an application, open **Bot** and copy the token.
+2. Under **OAuth2 → URL Generator**, tick the `bot` and `applications.commands` scopes.
+3. Tick these permissions: **View Channels, Send Messages, Embed Links, Read Message History**.
+4. Open the generated link and add the bot to your server.
 
-4. Start the bot:
+No privileged intents are needed. The bot uses `Guilds` and `GuildMessages` (to notice deleted messages). The old bot's artwork in `../assets/` can be uploaded here too.
 
-   ```sh
-   npm start
-   ```
+## Environment variables
 
-Commands are registered for the configured server when the bot starts. Keep `.env` private; it is excluded from Git.
+| Name | Required | Meaning |
+| --- | --- | --- |
+| `DISCORD_TOKEN` | Yes | Bot token. Keep it private. |
+| `DEV_GUILD_ID` | No | Registers the command in one server only, where it appears immediately. |
+| `DEFAULT_TIMEZONE` | No | Used at first setup. Default `Australia/Sydney`. |
+| `DATABASE_PATH` | No | Relative to `rebuild/`. Default `data/movie-night.sqlite`. |
+
+If you switch from `DEV_GUILD_ID` to global registration, the test server may list the command twice until the server-specific one is removed.
+
+## Run and test
+
+```sh
+npm start
+npm test      # no Discord account or token needed
+```
+
+Run only one copy of the bot per database.
 
 ## Commands
 
-All commands use `/movie-night`.
-
-| Command | Who can use it | Purpose |
+| Command | Who | Purpose |
 | --- | --- | --- |
-| `create` | Manage Server | Schedule a night, set the vote deadline, and choose the countdown/results channel |
-| `list [page]` | Everyone | List scheduled movie nights and event IDs, 5 per page |
-| `show event_id [page]` | Everyone | Show event details and movie IDs, 5 per page |
-| `add-movie` | Manage Server | Add a movie option |
-| `remove-movie` | Manage Server | Remove an option and its votes |
-| `open-voting` | Manage Server | Start voting |
-| `close-voting` | Manage Server | Close voting early |
-| `vote` | Everyone | Vote or change your vote while voting is open |
-| `announce event_id` | Manage Server | Post the result; ties are announced as co-winners, with a full-list attachment for large ties |
-| `help` | Everyone | Show command usage |
-| `privacy` | Everyone | Explain stored data and how it is used |
+| `/movie-night setup` | Manage Server | Choose the card's `channel`, the `timezone` and an optional `organiser_role` |
+| `/movie-night create` | Organisers | Open the form for the next movie night |
+| `/movie-night help` | Everyone | How it works |
 
-Use `/movie-night show` to find the movie IDs needed for `vote` and `remove-movie`. `list` and `show` display 5 entries per page; use their optional `page` value to view more. Event times must be complete ISO 8601 date-times with an explicit timezone, for example `2027-02-14T19:00+11:00` or `2027-02-14T08:00Z`.
+## For organisers
 
-Countdowns automatically close voting at the deadline, use Discord's live relative-time display, and are edited only when their content changes. The bot verifies saved countdowns at startup, recreates missing messages, and reacts to deletions while online. Event data and votes are stored in SQLite and survive restarts; existing database files are migrated automatically when new columns are needed.
+1. Run `/movie-night setup` in the channel you want. Running it again updates the same card.
+2. Run `/movie-night create`. Leave "Voting closes" blank to close 2 hours before the movie. The card updates with suggestions open.
+3. Use **Admin Controls** to add or remove movies, close suggestions and **Open voting** (at least 2 movies).
+4. When voting has closed, press **Announce results**.
 
-An announcement temporarily prevents voting and movie-option changes while it is being sent. It is recorded as announced only after Discord accepts the message; if sending fails, the claim is released so an admin can retry.
+Organisers are people with **Manage Server**. Setting `organiser_role` also lets that role in; it is off unless you set it, and `@everyone` clears it. `/movie-night` is visible to everyone, and each organiser action checks permission.
 
-## Privacy
+| State | What can happen |
+| --- | --- |
+| Suggestions open | Members suggest; close suggestions; open voting; edit; cancel |
+| Suggestions closed | Reopen suggestions; open voting; edit; cancel |
+| Voting open | Vote; manage movies; close voting; cancel |
+| Voting closed | Announce; reopen with a new deadline; cancel |
+| Results announced | Restore a deleted announcement; mark completed; create the next night |
+| Completed | Listed under **Past nights** |
+| Cancelled | Card shows it until the next night is created |
 
-The bot stores event titles and dates, server/channel IDs, the event creator's Discord ID, countdown message IDs, voting state, and each voter's Discord ID with their selected movie. It does not store usernames, ordinary message contents, or DMs. Data is kept in the host's SQLite database until the bot operator deletes it; members can use `/movie-night privacy` to see this notice. There is currently no self-service data deletion command, so contact the bot operator for removal requests.
+An announced night completes itself 12 hours after the movie starts, or when you create the next one. A deleted card is recreated. A deleted announcement stays deleted until you press **Restore announcement**.
 
-## Artwork
+## For members
 
-Generated bot artwork is in `assets/movie-night-avatar.png` (profile picture) and `assets/movie-night-banner.png` (banner). Upload the files in the Discord Developer Portal's application settings.
+Press 💡 **Suggest a movie** while suggestions are open, and 🗳️ **Vote** while voting is open. You can change your vote until it closes.
 
-## Tests
+## Structure
 
-Run the database workflow tests with:
-
-```sh
-npm test
 ```
+src/
+  index.js            connects to Discord, runs the 15-second scheduler
+  app.js              wires the parts together
+  config.js
+  core/               rules with no Discord code: store.js, time.js, errors.js
+  db/                 connection and numbered migrations
+  discord/
+    router.js         the one interaction handler
+    permissions.js    who counts as an organiser
+    handlers/         setup, member and organiser actions
+    views/            embeds, buttons, menus and forms
+    publisher.js      keeps posted messages in step with the database
+    render.js, ids.js
+test/
+```
+
+## How posting stays reliable
+
+Changes are saved first, with a note that certain messages are out of date. The publisher then sends or edits them, retrying with growing delays (up to an hour). Messages are only edited when their content changes, and votes redraw the card at most every 5 seconds. If it cannot tell whether a send worked, it searches the channel's last 100 messages before sending again. This makes duplicates very unlikely, but SQLite and Discord cannot guarantee exactly-once delivery.
+
+## Data
+
+Stored: server, channel and role IDs; movie nights and movies; creator, voter and suggester Discord IDs. No usernames or message content. There is no self-service deletion.
+
+## Limitations
+
+- Data from the old bot is not imported.
+- A night whose deadline passes during suggestions waits for an organiser to edit or cancel it.
+- No reminders or pings.
+- English only.
