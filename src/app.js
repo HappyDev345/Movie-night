@@ -22,17 +22,19 @@ function createApp({ db, client, config, now, random, fetch, log = console }) {
   function seed() {
     seeding = seeding.then(async () => {
       for (const row of store.needingPicks()) {
+        const settings = store.guild(row.guild_id);
+        const count = Math.min(settings.bot_picks, settings.total_limit);
         let picks = [];
         let note = tmdb.enabled ? NO_PICKS : 'Suggest the movies you want to watch!';
-        if (tmdb.enabled) {
+        if (tmdb.enabled && count) {
           try {
-            picks = await tmdb.picks(store.recentTmdbIds(row.guild_id));
+            picks = await tmdb.picks(store.recentTmdbIds(row.guild_id), count);
           } catch (error) {
             log.error('TMDB picks failed:', error.message);
           }
         }
         if (picks.length) note = null;
-        store.seed(row.id, picks, note);
+        store.seed(row.id, picks, count ? note : null, count > 0);
       }
     }).catch((error) => log.error('Fetching movie picks failed:', error));
     return seeding;

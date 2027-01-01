@@ -208,4 +208,6 @@ module.exports = [
     WHERE status IN ('scheduled','collecting_suggestions') AND opens_at < starts_at - 172800000
       AND starts_at - 172800000 > CAST(strftime('%s','now') AS INTEGER) * 1000;
   `,
+  // 5: how many movies the bot suggests for a new night.
+  `ALTER TABLE guilds ADD COLUMN bot_picks INTEGER NOT NULL DEFAULT 5;`,
 ];

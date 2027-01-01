@@ -5,7 +5,7 @@ const { parseWhen, checkTimezone } = require('./time');
 const { plan, runoffEnd, HOUR, MIN_NOTICE } = require('./schedule');
 
 // Defaults and the allowed range for the per-server settings.
-const LIMITS = { total: 15, perMember: 3, maxTotal: 100, maxPerMember: 10 };
+const LIMITS = { total: 15, perMember: 3, botPicks: 5, maxTotal: 100, maxPerMember: 10, maxBotPicks: 20 };
 const VOTE_REFRESH = 5_000; // at most one card redraw per this long while votes arrive
 const ACTIVE = ['scheduled', 'collecting_suggestions', 'voting', 'runoff', 'winner_announced'];
 const SUGGESTING = ['scheduled', 'collecting_suggestions'];
@@ -282,6 +282,8 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
           throw new UserError(`The per-member limit must be 1 to ${LIMITS.maxPerMember}.`);
         }
         const reminders = input.reminders == null ? old?.reminders ?? '1440,60,10' : parseReminders(input.reminders).join(',');
+        const picks = pick(input.botPicks, 'bot_picks', LIMITS.botPicks);
+        if (!(picks >= 0 && picks <= LIMITS.maxBotPicks)) throw new UserError(`I can suggest 0 to ${LIMITS.maxBotPicks} movies.`);
         const role = input.organiserRoleId === undefined ? old?.organiser_role_id ?? null : input.organiserRoleId;
         run(`INSERT INTO guilds (guild_id, channel_id, timezone, organiser_role_id, voice_channel_id, duration_min,
                reminders, suggestion_limit, statuses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -291,7 +293,7 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
                suggestion_limit = excluded.suggestion_limit, statuses = excluded.statuses`,
         guildId, pick(input.channelId, 'channel_id'), zone, role, pick(input.voiceChannelId, 'voice_channel_id', null),
         duration, reminders, limit, Number(pick(input.statuses, 'statuses', 1)));
-        run('UPDATE guilds SET total_limit = ? WHERE guild_id = ?', total, guildId);
+        run('UPDATE guilds SET total_limit = ?, bot_picks = ? WHERE guild_id = ?', total, picks, guildId);
         // A newly chosen voice channel applies to the active night.
         run(`UPDATE events SET discord_hash = NULL, discord_next_at = 0, discord_attempts = 0
              WHERE guild_id = ? AND status IN (${ACTIVE_SQL})`, guildId);
@@ -339,14 +341,14 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
     },
 
     /** TMDB picks arrive (or don't): suggestions open either way. */
-    seed(eventId, picks, note = null) {
+    seed(eventId, picks, note = null, wanted = true) {
       return tx(() => {
         const row = byId(eventId);
         if (!row || !SUGGESTING.includes(row.status)) return;
         for (const pick of picks) {
           try { insertMovie(row.id, pick, 'tmdb'); } catch (error) { if (!(error instanceof UserError)) throw error; }
         }
-        const failed = !picks.length;
+        const failed = wanted && !picks.length;
         setState(row, {
           status: 'collecting_suggestions',
           note: failed ? note : null,

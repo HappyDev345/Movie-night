@@ -4,7 +4,7 @@ Run `/movie-night`, enter a date and time, and the bot runs the rest: movie pick
 
 ## Features
 
-- Five varied picks from TMDB, plus member suggestions with TMDB search
+- Varied picks from TMDB (you choose how many), plus member suggestions with TMDB search
 - One persistent card that changes with each stage, with posters and countdowns
 - Public vote totals; who voted for what stays private
 - Automatic deadlines, one-hour tie-breaker and, if still tied, a recorded random pick
@@ -61,6 +61,123 @@ Without a token everything still works; members supply the movies. TMDB's free A
 
 No privileged intents are needed. The bot uses `Guilds`, `GuildMessages` and `GuildScheduledEvents`. The artwork in `assets/` can be used as its avatar and banner. For a stage channel, the bot must also be a stage moderator.
 
+## Docker deployment (Linux server)
+
+### Requirements
+
+- A 64-bit Linux server, AMD64 (`x86_64`) or ARM64 (`aarch64`); check with `uname -m`
+- [Docker Engine with the Compose plugin](https://docs.docker.com/engine/install/) and Git
+- Your bot token, and optionally a TMDB token
+- Outgoing internet access. No ports need to be opened.
+
+The commands below assume your user can run `docker`. If not, put `sudo` in front.
+
+### Install and start
+
+```sh
+git clone https://github.com/HappyDev345/Movie-night.git
+cd Movie-night
+cp .env.example .env
+nano .env                      # set DISCORD_TOKEN and TMDB_API_TOKEN
+chmod 600 .env
+docker compose up -d --build
+docker compose logs -f         # wait for "Ready as …", then press Ctrl+C
+```
+
+Then run `/movie-night-setup` in Discord (new installations only).
+
+**Only run one copy of the bot per token.** Stop it on any other computer first, or both will respond.
+
+Write values in `.env` without quotes. The database is kept in the Docker volume `movie-night-data`, and Compose sets `DATABASE_PATH` itself. To use a different file name in the volume, add `DATABASE_FILE=name.sqlite` to `.env`.
+
+### Everyday commands
+
+Run these from the `Movie-night` folder.
+
+| Task | Command |
+| --- | --- |
+| Logs | `docker compose logs -f --tail 100` |
+| Status | `docker compose ps` |
+| Restart | `docker compose restart` |
+| Apply a change to `.env` | `docker compose up -d` |
+| Stop | `docker compose stop` |
+| Start again | `docker compose start` |
+| Remove the container (data is kept) | `docker compose down` |
+
+**Never run `docker compose down -v`**: `-v` deletes the database.
+
+The bot restarts after crashes and reboots, unless you stopped it. Deadlines missed while it was off are processed when it starts.
+
+### Update
+
+```sh
+mkdir -p backups
+docker compose stop
+docker compose cp bot:/app/data "./backups/$(date +%F-%H%M%S)"
+git pull
+docker compose up -d --build
+docker compose logs --tail 50
+```
+
+### Back up
+
+```sh
+mkdir -p backups
+docker compose stop
+docker compose cp bot:/app/data "./backups/$(date +%F-%H%M%S)"
+docker compose start
+```
+
+Stopping first gives a consistent copy. Copy the whole folder, including any `-wal` file. Keep copies somewhere other than this server too.
+
+### Restore, or move your data from another computer
+
+Put `movie-night.sqlite` (and any `-wal` file beside it) in a folder such as `backups/restore`. If it comes from another computer, stop the bot there first. Then:
+
+```sh
+docker compose up --no-start --build   # creates the volume if it is new
+docker compose stop
+docker run --rm --user root -v movie-night-data:/app/data -v "$PWD/backups/restore:/restore:ro" movie-night-bot sh -c '
+  test -f /restore/movie-night.sqlite || exit 1
+  cd /app/data && rm -f movie-night.sqlite movie-night.sqlite-wal movie-night.sqlite-shm
+  cp /restore/movie-night.sqlite* . && chown -R node:node .'
+docker compose up -d
+```
+
+This replaces the current database, so back it up first.
+
+To go back to an older version of the bot, run `git checkout <commit>` before the steps above and restore the backup taken before that update. The commit must be one that includes the Docker files. `git switch main` returns to the latest version.
+
+### Building for AMD64 and ARM64
+
+Building on the server itself, as above, always matches its processor. To build on another machine (`docker buildx` is included with Docker):
+
+```sh
+docker run --privileged --rm tonistiigi/binfmt --install all   # once, for emulation
+docker buildx build --platform linux/arm64 -t movie-night-bot --load .   # or linux/amd64
+docker save movie-night-bot | gzip > movie-night-bot.tar.gz
+```
+
+On the server, in the `Movie-night` folder with `.env`:
+
+```sh
+gunzip -c movie-night-bot.tar.gz | docker load
+docker compose up -d --no-build
+```
+
+### Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| `permission denied … docker.sock` | Use `sudo`, or `sudo usermod -aG docker $USER` and log in again |
+| `docker: 'compose' is not a command` | Install the Compose plugin |
+| `env file .env not found` | `cp .env.example .env` and fill it in |
+| Restarting repeatedly | `docker compose logs --tail 50`; usually a missing or wrong `DISCORD_TOKEN` |
+| `SQLITE_READONLY` or `SQLITE_CANTOPEN` | `docker compose run --rm --no-deps --user root --cap-add CHOWN --cap-add DAC_OVERRIDE bot chown -R node:node /app/data` |
+| Build fails downloading packages | Check internet and DNS, then `docker compose build --no-cache` |
+| `exec format error` | The image was built for the other processor; rebuild for this one |
+| The bot is online but the card is missing | Run `/movie-night-setup` |
+
 ## Environment variables
 
 | Name | Required | Meaning |
@@ -105,6 +222,7 @@ Run `/movie-night-setup` with a `voice_channel`. Every other option is optional,
 | `reminders` | `24h, 1h, 10m` (`none` to disable) |
 | `suggestion_limit` | 3 per member (1 to 10) |
 | `total_limit` | 15 movies per night (2 to 100) |
+| `bot_suggestions` | 5 TMDB picks (0 to 20; 0 turns them off) |
 | `statuses` | On |
 | `organiser_role` | None. `@everyone` clears it |
 

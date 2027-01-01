@@ -24,6 +24,7 @@ const setupCommand = new SlashCommandBuilder()
   .addStringOption((o) => o.setName('reminders').setDescription('Before the start, e.g. 24h, 1h, 10m (or none)').setMaxLength(60))
   .addIntegerOption((o) => o.setName('suggestion_limit').setDescription('Suggestions per member (default 3)').setMinValue(1).setMaxValue(10))
   .addIntegerOption((o) => o.setName('total_limit').setDescription('Movies per night, including TMDB picks (default 15)').setMinValue(2).setMaxValue(100))
+  .addIntegerOption((o) => o.setName('bot_suggestions').setDescription('Movies the bot suggests from TMDB (default 5, 0 for none)').setMinValue(0).setMaxValue(20))
   .addBooleanOption((o) => o.setName('statuses').setDescription('Rotate the bot’s status messages (default on)'))
   .addRoleOption((o) => o.setName('organiser_role').setDescription('Extra role allowed to organise (@everyone clears it)'));
 
@@ -85,6 +86,7 @@ async function setup(interaction, { store, publisher, automate, config }) {
     reminders: options.getString('reminders'),
     suggestionLimit: options.getInteger('suggestion_limit'),
     totalLimit: options.getInteger('total_limit'),
+    botPicks: options.getInteger('bot_suggestions'),
     statuses: options.getBoolean('statuses'),
     organiserRoleId: role ? (role.id === guildId ? null : role.id) : undefined,
   });
@@ -97,7 +99,7 @@ async function setup(interaction, { store, publisher, automate, config }) {
   await interaction.editReply([
     `✅ **Saved.** Card: https://discord.com/channels/${guildId}/${row.channel_id}/${row.message_id}`,
     `Voice: <#${settings.voice_channel_id}> · Timezone: ${settings.timezone} · Length: ${settings.duration_min} min`,
-    `Reminders: ${reminders} · Suggestions: ${settings.total_limit} per night, ${settings.suggestion_limit} each · Statuses: ${settings.statuses ? 'on' : 'off'}`,
+    `Reminders: ${reminders} · Suggestions: ${settings.total_limit} per night, ${settings.suggestion_limit} each, ${settings.bot_picks} from me · Statuses: ${settings.statuses ? 'on' : 'off'}`,
     'Now just run `/movie-night`.',
   ].join('\n'));
 }

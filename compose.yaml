@@ -1,0 +1,34 @@
+name: movie-night
+
+services:
+  bot:
+    build: .
+    image: movie-night-bot
+    # A fixed name also stops a second copy being started (`--scale` fails).
+    container_name: movie-night-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Always on the volume, whatever DATABASE_PATH says in .env.
+      DATABASE_PATH: /app/data/${DATABASE_FILE:-movie-night.sqlite}
+    volumes:
+      - data:/app/data
+    init: true
+    stop_grace_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:
+    # A fixed name, so the same data is found from any folder.
+    name: movie-night-data

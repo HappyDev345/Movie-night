@@ -120,3 +120,15 @@ test('upgrading restores the 48 hour deadline and adds the total limit', () => {
   assert.deepEqual([row.opens_at, row.closes_at], [start - 48 * HOUR, start - 12 * HOUR]);
   assert.equal(db.prepare('SELECT total_limit FROM guilds').pluck().get(), 15);
 });
+
+test('the number of bot suggestions is configurable, including none', async () => {
+  for (const [botPicks, total, expected] of [[2, 15, 2], [0, 15, 0], [7, 15, 7], [7, 3, 3]]) {
+    const t = setup({ token: 'key' });
+    t.store.configureGuild(GUILD, { botPicks, totalLimit: total });
+    const { id } = await t.night({ movies: null });
+    assert.equal(t.store.movies(id).length, expected);
+    assert.equal(t.event(id).status, 'collecting_suggestions');
+    assert.doesNotMatch(textOf(t.card()), /Couldn’t fetch/);
+  }
+  assert.throws(() => setup().store.configureGuild(GUILD, { botPicks: 21 }), /0 to 20/);
+});

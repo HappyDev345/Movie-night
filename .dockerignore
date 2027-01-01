@@ -1,0 +1,9 @@
+# Nothing is sent to the build unless it is listed here, so secrets, Git history,
+# tests, local databases and backups can't end up in the image.
+**
+!package.json
+!package-lock.json
+!src/**
+!assets/**
+**/.env
+**/.env.*
