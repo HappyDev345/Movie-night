@@ -11,6 +11,10 @@ Run `/movie-night`, enter a date and time, and the bot runs the rest: movie pick
 - Automatic winner announcement and reminders
 - A Discord Scheduled Event that is renamed for the winner and completed afterwards
 - One active night per server, with past nights kept
+- Going / Maybe / Can't make it attendance
+- Members can view, replace and remove their own suggestions
+- Optionally keeps the card at the bottom of a busy channel
+- Post-movie star ratings, history and community statistics
 - Recovers from restarts, deleted cards and events, and failed requests
 
 ## Requirements
@@ -59,7 +63,7 @@ Without a token everything still works; members supply the movies. TMDB's free A
 3. Tick: **View Channels, Send Messages, Embed Links, Attach Files, Read Message History, Connect, Create Events, Manage Events**.
 4. Open the generated link and add the bot to your server.
 
-No privileged intents are needed. The bot uses `Guilds`, `GuildMessages` and `GuildScheduledEvents`. The artwork in `assets/` can be used as its avatar and banner. For a stage channel, the bot must also be a stage moderator.
+No privileged intents are needed (the sticky card counts messages without reading them). The bot uses `Guilds`, `GuildMessages` and `GuildScheduledEvents`. The artwork in `assets/` can be used as its avatar and banner. For a stage channel, the bot must also be a stage moderator.
 
 ## Docker deployment (Linux server)
 
@@ -207,6 +211,10 @@ Run only one copy of the bot per database. The card is re-checked at every start
 | --- | --- | --- |
 | `/movie-night` | Organisers | Enter a date and time |
 | `/movie-night-setup` | Manage Server | Settings |
+| `/next-movie` | Everyone | Next night, status and deadlines |
+| `/my-suggestions` | Everyone | View, replace or remove your suggestions |
+| `/movie-history` | Everyone | Past nights, winners, votes and ratings |
+| `/movie-stats` | Everyone | Totals, highest rated, most suggested, genres |
 
 Discord doesn't allow a command to run on its own and also have subcommands, which is why setup is separate. Help is the **How it works** button on the card.
 
@@ -225,6 +233,11 @@ Run `/movie-night-setup` with a `voice_channel`. Every other option is optional,
 | `bot_suggestions` | 5 TMDB picks (0 to 20; 0 turns them off) |
 | `statuses` | On |
 | `organiser_role` | None. `@everyone` clears it |
+| `sticky` | Off |
+| `sticky_channel` | The announcement channel |
+| `sticky_messages` | 5 (2 to 100) |
+| `sticky_cooldown` | 5 minutes (1 to 1440) |
+| `rating_days` | 7 days from the movie's start (0 turns ratings off) |
 
 ## Scheduling
 
@@ -248,6 +261,35 @@ Run `/movie-night` and enter a date (`friday`, `14/02`, `2027-02-14`; day before
 **Ties:** only the tied movies go to a tie-breaker and everyone votes again. A second tie is settled at random. Both are recorded (**Admin Controls → Statistics**). If nobody votes, all movies count as tied.
 
 **Too few movies at the suggestion deadline:** with one, it wins. With none, the night is cancelled and the channel is told.
+
+## Sticky card
+
+Turn it on with `/movie-night-setup sticky:True`. The full movie night card, with all its buttons, moves back to the bottom of its channel after `sticky_messages` messages from people, no sooner than `sticky_cooldown` after the last move. The new copy is posted before the old one is deleted, so there is only ever one card.
+
+Set `sticky_channel` to keep the card in a chat channel while announcements and reminders stay in the announcement channel. Bots and webhooks don't count. Messages are counted, not read.
+
+## Suggestions and attendance
+
+While suggestions are open, **My suggestions** on the card (or `/my-suggestions`) lets a member replace or remove their own. Organisers can remove any with **Admin Controls → Manage movies**. Two TMDB films are duplicates when their IDs match; hand-typed entries are compared by title and year.
+
+The card shows totals for **Going**, **Maybe** and **Can't make it**. Pressing your current answer removes it. Names are only visible to organisers under **Admin Controls → Attendance**.
+
+## Organiser controls
+
+| Control | When | Effect |
+| --- | --- | --- |
+| Get recommendations | Suggestions open | More TMDB films, optionally by genre, decade and length |
+| Extend suggestions / voting | While open | Moves the saved deadline (must be before the movie) |
+| Reopen voting | Winner announced, before the start | Keeps votes, withdraws the winner, announces again at the new deadline |
+| Edit date/time | Any active stage | Moves deadlines, reminders and the Discord event, and posts one notice |
+| Cancel night | Any active stage | Asks first, then tells the channel and rewrites earlier posts |
+| Attendance | Any active stage | Who answered what |
+
+## Ratings
+
+When a night completes, the bot posts once asking members to rate the winner from 1 to 5. Each member has one rating, which they can change until the rating period ends, and can add a short review. The post shows only the average and count. Reviews appear without names to organisers, under **Past nights**. Nights that finished before this feature have no ratings.
+
+## More detail
 
 **Cancelling** a night posts a new cancellation message, and changes its earlier reminders, voting notices and winner announcement to say it is cancelled.
 
@@ -283,7 +325,7 @@ Changes are saved first, with a note that certain messages are out of date. The 
 
 ## Data
 
-Stored: server, channel and role IDs; movie nights and movies; creator, voter and suggester Discord IDs. No usernames or message content. Suggested titles are sent to TMDB for searching. There is no self-service deletion.
+Stored: server, channel and role IDs; movie nights and movies; creator, voter, suggester, attendee and rater Discord IDs, and any reviews written. No usernames or message content. Suggested titles are sent to TMDB for searching. There is no self-service deletion.
 
 ## Limitations
 

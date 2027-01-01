@@ -210,4 +210,49 @@ module.exports = [
   `,
   // 5: how many movies the bot suggests for a new night.
   `ALTER TABLE guilds ADD COLUMN bot_picks INTEGER NOT NULL DEFAULT 5;`,
+  // 6: sticky reminder, attendance, ratings, and memory of what was already recommended.
+  `
+  ALTER TABLE guilds ADD COLUMN sticky_channel_id TEXT;
+  ALTER TABLE guilds ADD COLUMN sticky_enabled INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE guilds ADD COLUMN sticky_every INTEGER NOT NULL DEFAULT 5;
+  ALTER TABLE guilds ADD COLUMN sticky_cooldown_min INTEGER NOT NULL DEFAULT 5;
+  ALTER TABLE guilds ADD COLUMN rating_days INTEGER NOT NULL DEFAULT 7;
+  ALTER TABLE events ADD COLUMN rating_until INTEGER;
+  ALTER TABLE events ADD COLUMN recs_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE movies ADD COLUMN genres TEXT;
+
+  CREATE TABLE stickies (
+    guild_id   TEXT PRIMARY KEY REFERENCES guilds(guild_id) ON DELETE CASCADE,
+    channel_id TEXT,
+    message_id TEXT,
+    hash       TEXT,
+    counter    INTEGER NOT NULL DEFAULT 0,
+    posted_at  INTEGER NOT NULL DEFAULT 0,
+    retry_at   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+  );
+
+  CREATE TABLE attendance (
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id  TEXT NOT NULL,
+    response TEXT NOT NULL CHECK (response IN ('going','maybe','no')),
+    PRIMARY KEY (event_id, user_id)
+  );
+
+  CREATE TABLE ratings (
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id  TEXT NOT NULL,
+    stars    INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    review   TEXT,
+    PRIMARY KEY (event_id, user_id)
+  );
+
+  -- Every TMDB film a night has had, so removed ones aren't recommended again.
+  CREATE TABLE offered (
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    tmdb_id  INTEGER NOT NULL,
+    PRIMARY KEY (event_id, tmdb_id)
+  );
+  INSERT OR IGNORE INTO offered SELECT event_id, tmdb_id FROM movies WHERE tmdb_id IS NOT NULL;
+  `,
 ];

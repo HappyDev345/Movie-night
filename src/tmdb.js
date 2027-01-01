@@ -64,6 +64,19 @@ function createTmdb({ token, db, now = () => Date.now(), fetch = globalThis.fetc
     posterUrl: base && m.poster_path ? `${base}${m.poster_path}` : null,
   });
 
+  /** Adds genre names; list results only carry ids. Genres are left off if this fails. */
+  async function toMovies(list) {
+    const base = await posterBase();
+    let names = new Map();
+    try {
+      names = new Map((await request('/genre/movie/list', {}, 7 * 24 * HOUR)).genres.map((g) => [g.id, g.name]));
+    } catch { /* not essential */ }
+    return list.map((m) => ({
+      ...toMovie(m, base),
+      genres: (m.genres?.map((g) => g.name) ?? m.genre_ids?.map((id) => names.get(id)) ?? []).filter(Boolean).join(', ') || null,
+    }));
+  }
+
   const shuffle = (list) => {
     const out = [...list];
     for (let i = out.length - 1; i > 0; i -= 1) {
@@ -76,20 +89,33 @@ function createTmdb({ token, db, now = () => Date.now(), fetch = globalThis.fetc
   return {
     enabled: Boolean(token),
 
-    /** A varied handful: trending, popular and well-loved films, different genres first. */
-    async picks(exclude = new Set(), count = 5) {
+    /**
+     * A varied handful: trending, popular and well-loved films, different genres first.
+     * `exclude` is avoided where possible, `never` always. Filters narrow the search.
+     */
+    async picks(exclude = new Set(), count = 5, { never = new Set(), genre, decade, runtime } = {}) {
       const page = 1 + Math.floor(random() * 5);
-      const sources = await Promise.allSettled([
+      const discover = { sort_by: 'vote_average.desc', include_adult: 'false', page: String(page) };
+      const filtered = genre || decade || runtime;
+      const narrow = {
+        ...(genre ? { with_genres: String(genre) } : {}),
+        ...(decade ? { 'primary_release_date.gte': `${decade}-01-01`, 'primary_release_date.lte': `${decade + 9}-12-31` } : {}),
+        ...(runtime ? { 'with_runtime.lte': String(runtime) } : {}),
+      };
+      const sources = await Promise.allSettled(filtered ? [
+        request('/discover/movie', { ...discover, ...narrow, page: '1', 'vote_count.gte': '500' }, 24 * HOUR),
+        request('/discover/movie', { ...discover, ...narrow, sort_by: 'popularity.desc', 'vote_count.gte': '100' }, 24 * HOUR),
+      ] : [
         request('/trending/movie/week'),
         request('/movie/popular'),
-        request('/discover/movie', {
-          sort_by: 'vote_average.desc', 'vote_count.gte': '3000', include_adult: 'false', page: String(page),
-        }, 24 * HOUR),
+        request('/discover/movie', { ...discover, 'vote_count.gte': '3000' }, 24 * HOUR),
       ]);
       const today = new Date(now()).toISOString().slice(0, 10);
-      const pools = sources.map((s) => shuffle((s.value?.results ?? []).filter((m) => !m.adult && m.title
+      if (sources.every((s) => s.status === 'rejected')) throw new Error('TMDB could not be reached.');
+      const pools = sources.map((s) => shuffle((s.value?.results ?? []).filter((m) => !m.adult && m.title && !never.has(m.id)
         && m.overview && m.poster_path && m.release_date && m.release_date <= today)));
-      if (!pools.some((pool) => pool.length)) throw new Error('TMDB returned nothing usable.');
+      // Nothing left is a normal answer when asking for more; not for a first batch.
+      if (!never.size && !filtered && !pools.some((pool) => pool.length)) throw new Error('TMDB returned nothing usable.');
 
       const chosen = new Map();
       const genres = new Set();
@@ -106,22 +132,24 @@ function createTmdb({ token, db, now = () => Date.now(), fetch = globalThis.fetc
           }
         }
       }
-      const base = await posterBase();
-      return [...chosen.values()].map((m) => toMovie(m, base));
+      return toMovies([...chosen.values()]);
+    },
+
+    async genres() {
+      return (await request('/genre/movie/list', {}, 7 * 24 * HOUR)).genres.slice(0, 24);
     },
 
     async search(title, year) {
       const body = await request('/search/movie', {
         query: title, include_adult: 'false', ...(year ? { year: String(year) } : {}),
       }, HOUR);
-      const base = await posterBase();
-      return body.results.filter((m) => !m.adult && m.title).slice(0, 5).map((m) => toMovie(m, base));
+      return toMovies(body.results.filter((m) => !m.adult && m.title).slice(0, 5));
     },
 
     async movie(id) {
       const m = await request(`/movie/${Number(id)}`, {}, 24 * HOUR);
       if (m.adult) throw new UserError('Adult titles can’t be suggested.');
-      return toMovie(m, await posterBase());
+      return (await toMovies([m]))[0];
     },
   };
 }

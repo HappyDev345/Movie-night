@@ -1,5 +1,6 @@
 'use strict';
 const views = require('./views/member');
+const { ratingPost } = require('./views/extras');
 const { ACTIVE } = require('../core/store');
 
 /** Turns an outbox row into the message it should currently show (or null for none). */
@@ -17,6 +18,10 @@ function createRender(store) {
     if (row.kind === 'reminder' && open) return views.reminder(store, event, marker);
     // The new notice, and every earlier reminder or announcement about this night.
     if (event.status === 'cancelled') return views.cancelled(event, marker, row.kind);
+    // Only ever rewrites a post that exists.
+    if (row.kind === 'retracted') return row.message_id ? views.retracted(marker) : null;
+    if (row.kind === 'moved' && open) return views.moved(event, marker);
+    if (row.kind === 'rating' && event.status === 'completed') return ratingPost(store, event, marker);
     return null;
   };
 }

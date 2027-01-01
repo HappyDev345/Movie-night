@@ -2,6 +2,8 @@
 const { ChannelType, InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } = require('discord.js');
 const { UserError } = require('../../core/errors');
 const { createForm } = require('./organiser');
+const extras = require('../views/extras');
+const { summary } = require('../views/sticky');
 const { isOrganiser } = require('../permissions');
 
 // Discord can't have a bare command and subcommands under one name, hence two commands.
@@ -26,9 +28,25 @@ const setupCommand = new SlashCommandBuilder()
   .addIntegerOption((o) => o.setName('total_limit').setDescription('Movies per night, including TMDB picks (default 15)').setMinValue(2).setMaxValue(100))
   .addIntegerOption((o) => o.setName('bot_suggestions').setDescription('Movies the bot suggests from TMDB (default 5, 0 for none)').setMinValue(0).setMaxValue(20))
   .addBooleanOption((o) => o.setName('statuses').setDescription('Rotate the bot’s status messages (default on)'))
-  .addRoleOption((o) => o.setName('organiser_role').setDescription('Extra role allowed to organise (@everyone clears it)'));
+  .addRoleOption((o) => o.setName('organiser_role').setDescription('Extra role allowed to organise (@everyone clears it)'))
+  .addBooleanOption((o) => o.setName('sticky').setDescription('Keep the movie night card at the bottom of a busy channel'))
+  .addChannelOption((o) => o.setName('sticky_channel').setDescription('Where the sticky card lives (default: announcement channel)')
+    .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+  .addIntegerOption((o) => o.setName('sticky_messages').setDescription('Move the card down after this many messages (default 5)').setMinValue(2).setMaxValue(100))
+  .addIntegerOption((o) => o.setName('sticky_cooldown').setDescription('Minutes between moves (default 5)').setMinValue(1).setMaxValue(1440))
+  .addIntegerOption((o) => o.setName('rating_days').setDescription('Days members can rate a movie (default 7, 0 for none)').setMinValue(0).setMaxValue(30));
 
-const commands = [scheduleCommand, setupCommand];
+const quick = (name, description) => new SlashCommandBuilder().setName(name).setDescription(description)
+  .setContexts(InteractionContextType.Guild);
+
+const commands = [
+  scheduleCommand,
+  setupCommand,
+  quick('next-movie', 'When is the next movie night?'),
+  quick('my-suggestions', 'See, replace or remove your movie suggestions.'),
+  quick('movie-history', 'Past movie nights and their winners.'),
+  quick('movie-stats', 'Movie night statistics for this server.'),
+];
 
 const NEEDED = {
   ViewChannel: 'View Channel',
@@ -77,6 +95,17 @@ async function setup(interaction, { store, publisher, automate, config }) {
   requirePermissions(channel, me, NEEDED);
   requirePermissions(voice, me, VOICE_NEEDED);
 
+  const stickyEnabled = options.getBoolean('sticky');
+  const chosenSticky = options.getChannel('sticky_channel')?.id;
+  const stickyId = chosenSticky ?? existing?.sticky_channel_id ?? channelId;
+  if (stickyEnabled ?? existing?.sticky_enabled) {
+    const target = await interaction.client.channels.fetch(stickyId).catch(() => null);
+    if (!target || ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(target.type)) {
+      throw new UserError('Choose a normal text channel for the sticky card.');
+    }
+    requirePermissions(target, me, NEEDED);
+  }
+
   const role = options.getRole('organiser_role');
   const settings = store.configureGuild(guildId, {
     channelId,
@@ -88,6 +117,11 @@ async function setup(interaction, { store, publisher, automate, config }) {
     totalLimit: options.getInteger('total_limit'),
     botPicks: options.getInteger('bot_suggestions'),
     statuses: options.getBoolean('statuses'),
+    stickyEnabled: stickyEnabled === null || stickyEnabled === undefined ? undefined : Number(stickyEnabled),
+    stickyChannelId: chosenSticky,
+    stickyEvery: options.getInteger('sticky_messages'),
+    stickyCooldown: options.getInteger('sticky_cooldown'),
+    ratingDays: options.getInteger('rating_days'),
     organiserRoleId: role ? (role.id === guildId ? null : role.id) : undefined,
   });
   await automate(guildId);
@@ -100,12 +134,36 @@ async function setup(interaction, { store, publisher, automate, config }) {
     `✅ **Saved.** Card: https://discord.com/channels/${guildId}/${row.channel_id}/${row.message_id}`,
     `Voice: <#${settings.voice_channel_id}> · Timezone: ${settings.timezone} · Length: ${settings.duration_min} min`,
     `Reminders: ${reminders} · Suggestions: ${settings.total_limit} per night, ${settings.suggestion_limit} each, ${settings.bot_picks} from me · Statuses: ${settings.statuses ? 'on' : 'off'}`,
+    settings.sticky_enabled
+      ? `Sticky card: on in <#${store.cardChannel(settings)}>, moves after ${settings.sticky_every} messages, at least ${settings.sticky_cooldown_min} min apart`
+      : 'Sticky card: off (`sticky:True` to turn it on)',
+    `Ratings: ${settings.rating_days ? `open for ${settings.rating_days} days` : 'off'}`,
     'Now just run `/movie-night`.',
   ].join('\n'));
 }
 
+/** The quick commands: private answers to common questions. */
+async function answer(interaction, { store }) {
+  const { guildId, commandName } = interaction;
+  if (!store.guild(guildId)) throw new UserError('Movie Night isn’t set up here yet.');
+  store.tick();
+  let reply;
+  if (commandName === 'movie-history') reply = extras.historyList(store, guildId, 0);
+  else if (commandName === 'movie-stats') reply = extras.statistics(store, guildId);
+  else if (commandName === 'my-suggestions') {
+    if (!store.activeEvent(guildId)) throw new UserError('No movie night is active right now.');
+    reply = extras.mine(store, store.activeEvent(guildId), interaction.user.id);
+  } else {
+    const next = store.activeEvent(guildId);
+    reply = next ? summary(store, next) : { content: 'No movie night is scheduled yet.' };
+  }
+  await interaction.reply({ ...reply, flags: MessageFlags.Ephemeral });
+}
+
 async function run(interaction, context) {
-  if (interaction.commandName === 'movie-night') await schedule(interaction, context);
+  if (['next-movie', 'my-suggestions', 'movie-history', 'movie-stats'].includes(interaction.commandName)) {
+    await answer(interaction, context);
+  } else if (interaction.commandName === 'movie-night') await schedule(interaction, context);
   else if (interaction.commandName === 'movie-night-setup') await setup(interaction, context);
 }
 

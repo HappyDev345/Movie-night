@@ -6,6 +6,7 @@ const {
 } = require('./common');
 const { ACTIVE, SUGGESTING } = require('../../core/store');
 const { ATTRIBUTION } = require('../../tmdb');
+const { attendanceButtons, attendanceLine } = require('./extras');
 
 const SOURCE = { tmdb: '🎲 TMDB pick', member: '🙋 Member pick', organiser: '🎛️ Organiser pick' };
 const sourceOf = (m) => (m.suggested_by ? `🙋 <@${m.suggested_by}>` : SOURCE[m.source]);
@@ -39,6 +40,7 @@ function eventSummary(store, event) {
 function actions(store, event) {
   return [
     SUGGESTING.includes(event.status) && button('suggest', [event.id], 'Suggest a Movie', { style: ButtonStyle.Primary, emoji: '💡' }),
+    SUGGESTING.includes(event.status) && button('mylist', [event.id], 'My suggestions', { emoji: '🙋' }),
     isVoting(event) && button('vote', [event.id], 'Vote', { style: ButtonStyle.Success, emoji: '🗳️' }),
     hasTotals(store, event) && button('results', [event.id, 0], isVoting(event) ? 'All results' : 'Final results', { emoji: '📊' }),
     event.status !== 'cancelled' && button('view', [event.id, 0], 'Movie details', { emoji: '🎞️' }),
@@ -95,11 +97,13 @@ function card(store, guildId, marker) {
       poster = winner.poster_url;
     }
   } else if (event.note) lines.push('', event.note);
+  const coming = ACTIVE.includes(event.status) && event.starts_at > store.now();
+  if (coming) lines.push('', attendanceLine(store, event.id));
   if (event.discord_event_id && event.status !== 'cancelled') lines.push('', `[Open the Discord event](${eventUrl(event)})`);
 
   const built = embed(`🎬 ${safe(event.name)}`, lines.join('\n'), STATUS[event.status].color).setFooter(footer(marker));
   if (poster) built.setThumbnail(poster);
-  return view(built, rows(actions(store, event), general));
+  return view(built, rows(actions(store, event), coming ? attendanceButtons(event) : [], general));
 }
 
 /** Posters and descriptions, a few per page. */
@@ -118,7 +122,7 @@ function details(store, event, userId, index, notice) {
     if (m.poster_url) built.setThumbnail(m.poster_url);
     return built;
   });
-  const response = view([header, ...cards], rows(actions(store, event).slice(0, 3), pager('view', [event.id], list)));
+  const response = view([header, ...cards], rows(actions(store, event).filter(Boolean).slice(0, -1), pager('view', [event.id], list)));
   if (notice) response.content = notice;
   return response;
 }
@@ -156,10 +160,10 @@ function results(store, event, index) {
 }
 
 /** Search matches for a suggestion, with the option to keep what was typed. */
-function matches(event, found, typed) {
+function matches(event, found, typed, replaceId = 0) {
   return view(
     embed('🔎 Which one did you mean?', found.map((m, i) => `**${i + 1}.** ${movieText(m)}${stars(m)}`).join('\n')),
-    [select('pick', [event.id], 'Choose the movie…', [
+    [select('pick', [event.id, replaceId], 'Choose the movie…', [
       ...found.map((m, i) => ({ label: `${i + 1}. ${m.title}${m.year ? ` (${m.year})` : ''}`, value: m.tmdbId, description: m.overview })),
       { label: 'None of these: add what I typed', value: 'typed', description: typed },
     ])],
@@ -204,7 +208,10 @@ function reminder(store, event, marker) {
   return view(built);
 }
 
-const REPLACED = { reminder: 'reminder', voting: 'voting notice', runoff: 'tie-breaker notice', result: 'winner announcement' };
+const REPLACED = {
+  reminder: 'reminder', voting: 'voting notice', runoff: 'tie-breaker notice', result: 'winner announcement',
+  moved: 'date change', retracted: 'post',
+};
 
 /** `kind` says which earlier post is being replaced; 'cancelled' is the new notice. */
 function cancelled(event, marker, kind) {
@@ -219,22 +226,12 @@ function cancelled(event, marker, kind) {
 }
 
 // ---- extras ----
-function past(store, guildId, index) {
-  const list = page(store.pastEvents(guildId), index, 10);
-  const lines = list.items.map((e) => {
-    const winner = winnerOf(store, e);
-    return `${time(e.starts_at, 'd')} · ${winner ? movieText(winner) : safe(e.name)}`;
-  });
-  return view(
-    embed('📦 Past movie nights', lines.join('\n') || 'Nothing here yet.'),
-    [
-      ...(list.items.length ? [select('open', [], 'See a past night…', list.items.map((e) => ({
-        label: winnerOf(store, e)?.title ?? e.name, value: e.id, description: new Date(e.starts_at).toISOString().slice(0, 10),
-      })))] : []),
-      ...rows(pager('past', [], list)),
-    ],
-  );
-}
+const moved = (event, marker) => view(embed('📅 Movie night has moved', [
+  `It’s now ${time(event.starts_at)} (${time(event.starts_at, 'R')}).`, 'The card has the updated deadlines.',
+].join('\n'), BRAND).setFooter(footer(marker)));
+
+const retracted = (marker) => view(embed('🔓 Voting was reopened', 'This earlier post no longer applies. Check the card for the latest.',
+  STATUS.cancelled.color).setFooter(footer(marker)));
 
 // TMDB asks for its logo beside the credit. Save an approved one here to show it.
 const LOGO = path.join(__dirname, '..', '..', '..', 'assets', 'tmdb-logo.png');
@@ -242,9 +239,12 @@ const LOGO = path.join(__dirname, '..', '..', '..', 'assets', 'tmdb-logo.png');
 function help() {
   const built = embed('❔ How Movie Night works', [
   '**Suggest:** press 💡 and type a title. Each night has a limit for the whole list and for each member. Suggestions close 48 hours before the movie.',
+  '**Your picks:** press 🙋 **My suggestions** to replace or remove your own while suggestions are open.',
+  '**Coming?** answer Going, Maybe or Can’t make it. Press it again to remove your answer.',
   '**Vote:** press 🗳️ and pick. One vote each, change it any time. Totals are public; who voted for what is private.',
   '**Ties:** a one-hour tie-breaker runs. If that ties too, the bot picks one of them at random.',
   '**Results:** the winner is announced automatically, and reminders follow.',
+  '**Afterwards:** rate the movie out of 5. `/next-movie`, `/movie-history` and `/movie-stats` show the rest.',
   '*With less than 48 hours’ notice, the deadlines are squeezed to fit.*',
   '',
   '**Organisers:** `/movie-night` schedules a night; `/movie-night-setup` configures the bot.',
@@ -259,6 +259,6 @@ function help() {
 }
 
 module.exports = {
-  card, details, ballot, results, matches, announcement, votingNotice, runoffNotice, reminder, cancelled,
-  past, help, eventSummary, hasTotals, ACTIVE,
+  card, details, ballot, results, matches, announcement, votingNotice, runoffNotice, reminder, cancelled, winnerOf,
+  moved, retracted, help, eventSummary, hasTotals, ACTIVE,
 };

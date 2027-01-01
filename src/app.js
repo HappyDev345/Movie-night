@@ -6,6 +6,7 @@ const { createRender } = require('./discord/render');
 const { createRouter } = require('./discord/router');
 const { createScheduledEvents } = require('./discord/scheduledEvents');
 const { createPresence } = require('./discord/presence');
+const { createSticky } = require('./discord/sticky');
 
 const NO_PICKS = 'Couldn’t fetch movie picks from TMDB just now. Suggest your own!';
 
@@ -16,6 +17,7 @@ function createApp({ db, client, config, now, random, fetch, log = console }) {
   const publisher = createPublisher({ store, client, render: createRender(store), log });
   const events = createScheduledEvents({ store, client, log });
   const presence = createPresence({ store, client, log });
+  const sticky = createSticky({ store, publisher, client, log });
   let seeding = Promise.resolve();
 
   /** Fills new nights with TMDB picks. Never blocks a night from going ahead. */
@@ -48,6 +50,7 @@ function createApp({ db, client, config, now, random, fetch, log = console }) {
     await publisher.flush(guildId);
     await events.sync(guildId);
     await publisher.flush(guildId);
+    await sticky.update(guildId);
   }
 
   async function heartbeat() {
@@ -57,11 +60,12 @@ function createApp({ db, client, config, now, random, fetch, log = console }) {
     await publisher.flushAll();
     await events.syncAll();
     await publisher.flushAll();
+    await sticky.updateAll();
     presence.update();
   }
 
   const handle = createRouter({ store, publisher, tmdb, automate, config, log });
-  return { store, tmdb, publisher, events, presence, handle, automate, heartbeat };
+  return { store, tmdb, publisher, events, presence, sticky, handle, automate, heartbeat };
 }
 
 module.exports = { createApp };

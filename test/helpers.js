@@ -14,12 +14,12 @@ function checkPayload(payload) {
   const components = (payload.components ?? []).map((c) => c.toJSON());
   assert.ok((payload.content ?? '').length <= 2000);
   assert.ok(components.length <= 5, 'too many rows');
-  const ids = components.flatMap((r) => r.components.map((c) => c.custom_id));
+  const ids = components.flatMap((r) => r.components.map((c) => c.custom_id).filter(Boolean));
   assert.equal(new Set(ids).size, ids.length, `duplicate custom ids: ${ids}`);
   for (const row of components) {
     assert.ok(row.components.length <= 5);
     for (const c of row.components) {
-      assert.ok(c.custom_id.length <= 100);
+      assert.ok(c.url || c.custom_id.length <= 100);
       if (c.options) assert.ok(c.options.length >= 1 && c.options.length <= 25);
     }
   }

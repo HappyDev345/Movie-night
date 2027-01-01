@@ -120,5 +120,5 @@ test('member picks a TMDB match from the search', async () => {
   const [movie] = t.store.movies(n.id);
   assert.deepEqual([movie.title, movie.tmdb_id, movie.source, movie.suggested_by], ['Interstellar', 157336, 'member', 'member-1']);
   const again = await t.press(`mn:savesuggest:${n.id}`, { fields: { title: 'x', link: 'https://www.themoviedb.org/movie/157336-interstellar' } });
-  assert.match(again.text, /already on the list/);
+  assert.match(again.text, /already been suggested/);
 });

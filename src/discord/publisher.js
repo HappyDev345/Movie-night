@@ -39,11 +39,41 @@ function createPublisher({ store, client, render, log = console }) {
       && m.embeds[0]?.footer?.text?.endsWith(marker)) ?? null;
   }
 
+  const nonceFor = (key, revision) => createHash('sha1').update(`${key}:${revision}`).digest('hex').slice(0, 24);
+
+  /**
+   * Posts the card afresh, then removes the old one, so a refused post never
+   * leaves the channel without a card.
+   */
+  async function replaceCard(row, channelId, payload, marker, revision, hash) {
+    const channel = await client.channels.fetch(channelId);
+    let message;
+    try {
+      message = await channel.send({ ...payload, nonce: nonceFor(row.key, revision), enforceNonce: true });
+    } catch (error) {
+      // Keep the card that is still there up to date while we wait to retry.
+      const current = await client.channels.fetch(row.channel_id).then((c) => fetchMessage(c, row.message_id)).catch(() => null);
+      await current?.edit(payload).catch(() => {});
+      throw error;
+    }
+    set(row.key, { message_id: message.id, channel_id: channelId, sending: 0, hash, published_at: store.now() });
+    const oldChannel = await client.channels.fetch(row.channel_id).catch(() => null);
+    const old = oldChannel && await fetchMessage(oldChannel, row.message_id).catch(() => null);
+    await old?.delete().catch((error) => log.warn('Could not remove the old card:', error.message));
+    // Also clears a copy left behind if the bot stopped between posting and saving.
+    const recent = await channel.messages.fetch({ limit: 20 }).catch(() => new Map());
+    for (const other of recent.values()) {
+      if (other.id !== message.id && other.author.id === client.user.id
+        && other.embeds[0]?.footer?.text?.endsWith(marker)) await other.delete().catch(() => {});
+    }
+  }
+
   async function deliver(key) {
     let row = read(key);
     if (!row || row.wanted <= row.sent || row.next_attempt_at > store.now()) return;
     const revision = row.wanted;
-    const home = store.guild(row.guild_id).channel_id;
+    const settings = store.guild(row.guild_id);
+    const home = row.kind === 'dashboard' ? store.cardChannel(settings) : settings.channel_id;
     const done = () => set(key, { sent: revision, sending: 0, attempts: 0, next_attempt_at: 0, last_error: null });
 
     try {
@@ -52,14 +82,11 @@ function createPublisher({ store, client, render, log = console }) {
       if (!payload) return done();
       const hash = createHash('sha1').update(JSON.stringify(payload)).digest('hex');
 
-      // The card follows the configured channel, and is reposted for a new night.
+      // The card moves when its channel changes, for a new night, and when chat buries it.
       // Everything else stays where it was posted.
       if (row.kind === 'dashboard' && row.message_id && (row.channel_id !== home || row.hash === 'repost')) {
-        const oldChannel = await client.channels.fetch(row.channel_id).catch(() => null);
-        const old = oldChannel && await fetchMessage(oldChannel, row.message_id).catch(() => null);
-        await old?.delete().catch((error) => log.warn(`Could not remove old ${key}:`, error.message));
-        set(key, { message_id: null, channel_id: null, sending: 0, hash: null });
-        row = read(key);
+        await replaceCard(row, home, payload, marker, revision, hash);
+        return done();
       }
 
       const channelId = row.channel_id ?? home;
@@ -81,7 +108,7 @@ function createPublisher({ store, client, render, log = console }) {
         message = await channel.send({
           ...payload,
           // Includes the revision so a deliberate resend isn't swallowed as a repeat.
-          nonce: createHash('sha1').update(`${key}:${revision}`).digest('hex').slice(0, 24),
+          nonce: nonceFor(key, revision),
           enforceNonce: true,
         });
       }

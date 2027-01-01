@@ -57,6 +57,8 @@ function createBot({ client, db, config, now, fetch, log = console }) {
   client.on(Events.GuildScheduledEventDelete, (e) => app.events.deleted(e.id)
     .catch((error) => log.error('Could not restore a deleted event:', error.message)));
   client.on(Events.MessageDelete, deleted);
+  client.on(Events.MessageCreate, (message) => app.sticky.messageCreated(message)
+    .catch((error) => log.error('Sticky message failed:', error.message)));
   client.on(Events.MessageBulkDelete, (messages) => messages.forEach(deleted));
   client.on(Events.Error, (error) => log.error('Discord client error:', error));
 

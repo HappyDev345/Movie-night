@@ -41,4 +41,12 @@ const movieModal = (customId, title, values = {}) => modal(customId, title, [
   { id: 'link', label: 'Link (optional)', max: 200, value: values.link, placeholder: 'https://…' },
 ]);
 
-module.exports = { scheduleModal, editModal, addMoviesModal, movieModal };
+const deadlineModal = (action, args, title, zone, value) => modal(id(action, ...args), title, [
+  { id: 'until', label: 'New deadline', max: 40, required: true, value, placeholder: 'friday 7pm  or  14/02 19:00', hint: `Day/month. Timezone: ${zone}` },
+]);
+
+const reviewModal = (eventId, value) => modal(id('savereview', eventId), 'Your review', [
+  { id: 'review', label: 'A sentence or two (organisers can read it)', max: 300, long: true, value },
+]);
+
+module.exports = { deadlineModal, reviewModal, scheduleModal, editModal, addMoviesModal, movieModal };

@@ -2,7 +2,7 @@
 const { UserError } = require('../../core/errors');
 const { formatInput } = require('../../core/time');
 const views = require('../views/organiser');
-const { scheduleModal, editModal, addMoviesModal, movieModal } = require('../views/modals');
+const { scheduleModal, editModal, addMoviesModal, movieModal, deadlineModal } = require('../views/modals');
 const { button, rows, view, embed, ButtonStyle, movieText, safe } = require('../views/common');
 const { id } = require('../ids');
 
@@ -47,7 +47,89 @@ function ask(question, action, back) {
 /** Also used by `/movie-night`. */
 const createForm = (ctx) => scheduleModal(ctx.store.guild(ctx.guildId).timezone, drafts.get(draftKey(ctx)));
 
+const filtersOf = (ctx) => [ctx.args[1] || 0, ctx.args[2] || 0, ctx.args[3] || 0];
+
+async function recommendations(ctx, filters, notice) {
+  const event = ctx.store.event(ctx.guildId, ctx.args[0]);
+  const genres = ctx.tmdb.enabled ? await ctx.tmdb.genres().catch(() => []) : [];
+  return views.recommendations(event, genres, filters, notice);
+}
+
+/** One menu changed: redraw with that filter updated. */
+const filter = (position) => ({
+  run(ctx) {
+    const filters = filtersOf(ctx);
+    filters[position] = Number(ctx.values[0]);
+    return recommendations(ctx, filters);
+  },
+});
+
+const deadlineTitle = (event) => (['voting', 'runoff'].includes(event.status) ? 'Extend voting' : 'Extend suggestions');
+
 const handlers = {
+  recs: {
+    run(ctx) {
+      if (!ctx.tmdb.enabled) throw new UserError('Recommendations need a TMDB token (`TMDB_API_TOKEN`).');
+      return recommendations(ctx, filtersOf(ctx));
+    },
+  },
+  recgenre: filter(0),
+  recdecade: filter(1),
+  recruntime: filter(2),
+  recget: {
+    async run(ctx) {
+      const [eventId] = ctx.args;
+      if (!ctx.tmdb.enabled) throw new UserError('Recommendations need a TMDB token (`TMDB_API_TOKEN`).');
+      const filters = filtersOf(ctx);
+      const [genre, decade, runtime] = filters;
+      const { count, never } = ctx.store.startRecommendations(ctx.guildId, eventId);
+      let picks;
+      try {
+        const avoid = new Set([...never, ...ctx.store.recentTmdbIds(ctx.guildId)]);
+        picks = await ctx.tmdb.picks(avoid, count, { never, genre, decade, runtime });
+      } catch (error) {
+        ctx.log.warn?.('TMDB recommendations failed:', error.message);
+        throw new UserError('TMDB didn’t answer. Nothing was changed; try again shortly.');
+      }
+      const added = ctx.store.addRecommendations(ctx.guildId, eventId, picks);
+      return recommendations(ctx, filters, added.length
+        ? `✅ Added ${added.map((t) => `**${safe(t)}**`).join(', ')}.`
+        : 'No new films matched. Try different filters.');
+    },
+  },
+  attendance: { run: (ctx) => views.attendance(ctx.store, ctx.store.event(ctx.guildId, ctx.args[0]), ctx.args[1]) },
+  extend: {
+    modal: true,
+    run(ctx) {
+      const event = ctx.store.event(ctx.guildId, ctx.args[0]);
+      const zone = ctx.store.guild(ctx.guildId).timezone;
+      const current = { voting: event.closes_at, runoff: event.runoff_ends_at }[event.status] ?? event.opens_at;
+      return deadlineModal('saveextend', [event.id], deadlineTitle(event), zone, formatInput(current, zone));
+    },
+  },
+  saveextend: {
+    run(ctx) {
+      const [eventId] = ctx.args;
+      const voting = ['voting', 'runoff'].includes(ctx.store.event(ctx.guildId, eventId).status);
+      ctx.store[voting ? 'extendVoting' : 'extendSuggestions'](ctx.guildId, eventId, ctx.fields('until').until);
+      return manage(ctx, eventId, '⏳ Deadline extended.');
+    },
+  },
+  confirmreopen: ask(() => 'Reopen voting? The winner is withdrawn, earlier votes are kept, and a new result is announced when it closes.', 'reopen', 'panel'),
+  reopen: {
+    modal: true,
+    run(ctx) {
+      const event = ctx.store.event(ctx.guildId, ctx.args[0]);
+      return deadlineModal('savereopen', [event.id], 'Reopen voting', ctx.store.guild(ctx.guildId).timezone);
+    },
+  },
+  savereopen: {
+    run(ctx) {
+      ctx.store.reopenVoting(ctx.guildId, ctx.args[0], ctx.fields('until').until);
+      return manage(ctx, ctx.args[0], '🔓 Voting is open again.');
+    },
+  },
+
   panel: { run: (ctx) => views.panel(ctx.store, ctx.guildId) },
   stats: { run: (ctx) => views.stats(ctx.store, ctx.store.event(ctx.guildId, ctx.args[0])) },
 
@@ -138,7 +220,7 @@ const handlers = {
   openvoting: simple('openVoting', '🗳️ Voting is open.'),
   confirmclose: ask(() => 'Close this round of voting now? A tie starts a tie-breaker.', 'close', 'panel'),
   close: simple('closeVoting', '🔒 Round closed.'),
-  confirmcancel: ask((ctx, event) => `Cancel **${safe(event.name)}**? The Discord event is cancelled too. This can’t be undone.`, 'cancel', 'panel'),
+  confirmcancel: ask((ctx, event) => `Cancel **${safe(event.name)}**? The Discord event is cancelled and the channel is told. This can’t be undone.`, 'cancel', 'panel'),
   cancel: simple('cancelEvent', '🚫 Cancelled.'),
   complete: simple('completeEvent', '✅ Marked completed.'),
   repost: simple('repostResult', '🔁 Sending. An announcement that still exists isn’t posted twice.'),

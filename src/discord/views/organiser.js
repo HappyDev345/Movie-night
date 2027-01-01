@@ -4,6 +4,7 @@ const {
   STATUS, ButtonStyle, safe, movieText, fitLines, plural, embed, button, rows, page, pager, select, view,
 } = require('./common');
 const { eventSummary, hasTotals } = require('./member');
+const { RESPONSE, CODES, attendanceLine } = require('./extras');
 
 const primary = { style: ButtonStyle.Primary };
 const success = { style: ButtonStyle.Success };
@@ -52,11 +53,17 @@ function manage(store, event, notice) {
       [
         [...SUGGESTING, 'voting'].includes(status) && button('addmovies', args, 'Add movies', { ...primary, emoji: '➕' }),
         movies.length > 0 && button('movies', [...args, 0], 'Manage movies', { emoji: '🎞️' }),
+        SUGGESTING.includes(status) && button('recs', [...args, 0, 0, 0], 'Get recommendations', { emoji: '🔄' }),
+        active && button('attendance', [...args, 0], 'Attendance', { emoji: '🙋' }),
         button('stats', args, 'Statistics', { emoji: '📈' }),
       ],
       [
         SUGGESTING.includes(status) && button('openvoting', args, 'Open voting now', { emoji: '⏩', disabled: movies.length < 2 }),
+        SUGGESTING.includes(status) && button('extend', args, 'Extend suggestions', { emoji: '⏳' }),
+        ['voting', 'runoff'].includes(status) && button('extend', args, 'Extend voting', { emoji: '⏳' }),
         ['voting', 'runoff'].includes(status) && button('confirmclose', args, 'Close voting now', { emoji: '⏩' }),
+        status === 'winner_announced' && event.starts_at > store.now()
+          && button('confirmreopen', args, 'Reopen voting', { emoji: '🔓' }),
         hasTotals(store, event) && button('results', [event.id, 0], 'Results', { emoji: '📊' }),
         ['winner_announced', 'completed'].includes(status) && button('repost', args, 'Restore announcement', { emoji: '🔁' }),
         status === 'winner_announced' && button('complete', args, 'Mark completed', { emoji: '✅' }),
@@ -121,4 +128,36 @@ const movie = (event, item) => {
   );
 };
 
-module.exports = { panel, manage, stats, confirm, movieList, movie };
+const DECADES = [2020, 2010, 2000, 1990, 1980, 1970, 1960];
+const RUNTIMES = [90, 105, 120, 150];
+
+/** The chosen filters travel in the component ids, so they survive a restart. */
+function recommendations(event, genres, [genre, decade, runtime], notice) {
+  const args = [event.id, genre, decade, runtime];
+  const choice = (action, placeholder, current, options) => select(action, args, placeholder,
+    [{ label: `Any ${placeholder.toLowerCase()}`, value: 0 }, ...options].map((o) => ({ ...o, default: o.value === current })));
+  return view(
+    embed('🔄 Get recommendations', [notice, 'Adds more TMDB films to the list. Filters are optional. Nothing already listed is removed.']
+      .filter(Boolean).join('\n\n')),
+    [
+      ...(genres.length ? [choice('recgenre', 'Genre', genre, genres.map((g) => ({ label: g.name, value: g.id })))] : []),
+      choice('recdecade', 'Decade', decade, DECADES.map((d) => ({ label: `${d}s`, value: d }))),
+      choice('recruntime', 'Length', runtime, RUNTIMES.map((m) => ({ label: `Up to ${m} minutes`, value: m }))),
+      ...rows([button('recget', args, 'Get more', { ...success, emoji: '🔄' }), button('panel', [], 'Back', { emoji: '↩️' })]),
+    ],
+  );
+}
+
+function attendance(store, event, index) {
+  const list = page(store.attendees(event.id), index, 40);
+  const lines = CODES.flatMap((code) => {
+    const people = list.items.filter((a) => a.response === code);
+    return people.length ? [`**${RESPONSE[code]}**`, people.map((a) => `<@${a.user_id}>`).join(' '), ''] : [];
+  });
+  return view(
+    embed('🙋 Attendance', [attendanceLine(store, event.id), '', ...(lines.length ? lines : ['Nobody has answered yet.'])].join('\n')),
+    rows([...pager('attendance', [event.id], list), button('panel', [], 'Back', { emoji: '↩️' })]),
+  );
+}
+
+module.exports = { panel, manage, stats, confirm, movieList, movie, recommendations, attendance };
