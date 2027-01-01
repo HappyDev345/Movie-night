@@ -204,8 +204,19 @@ function reminder(store, event, marker) {
   return view(built);
 }
 
-const cancelled = (event, marker) => view(embed('🚫 Movie night cancelled', event.note, STATUS.cancelled.color)
-  .setFooter(footer(marker)));
+const REPLACED = { reminder: 'reminder', voting: 'voting notice', runoff: 'tie-breaker notice', result: 'winner announcement' };
+
+/** `kind` says which earlier post is being replaced; 'cancelled' is the new notice. */
+function cancelled(event, marker, kind) {
+  const old = REPLACED[kind];
+  const lines = [
+    `The movie night planned for ${time(event.starts_at)} **will not be going ahead**.`,
+    ...(event.note ? [event.note] : []),
+    ...(old ? [`*This replaces an earlier ${old}.*`] : []),
+  ];
+  return view(embed(old ? `🚫 Cancelled: ${old}` : '🚫 Movie night cancelled', lines.join('\n'), STATUS.cancelled.color)
+    .setFooter(footer(marker)));
+}
 
 // ---- extras ----
 function past(store, guildId, index) {

@@ -15,7 +15,8 @@ function createRender(store) {
     if (row.kind === 'voting' && event.status === 'voting') return views.votingNotice(store, event, marker);
     if (row.kind === 'runoff' && event.status === 'runoff') return views.runoffNotice(store, event, marker);
     if (row.kind === 'reminder' && open) return views.reminder(store, event, marker);
-    if (row.kind === 'cancelled' && event.status === 'cancelled') return views.cancelled(event, marker);
+    // The new notice, and every earlier reminder or announcement about this night.
+    if (event.status === 'cancelled') return views.cancelled(event, marker, row.kind);
     return null;
   };
 }

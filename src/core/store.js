@@ -178,9 +178,12 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
 
   function cancel(row, note) {
     setState(row, { status: 'cancelled', note });
-    // Anything not yet posted must not go out.
-    run("DELETE FROM messages WHERE event_id = ? AND message_id IS NULL AND sending = 0 AND kind != 'cancelled'", row.id);
-    if (note) touch(row.guild_id, 'cancelled', row.id);
+    // Anything not yet posted must not go out. Anything already posted is rewritten.
+    run("DELETE FROM messages WHERE event_id = ? AND message_id IS NULL AND sending = 0", row.id);
+    for (const post of all('SELECT key, kind FROM messages WHERE event_id = ?', row.id)) {
+      touch(row.guild_id, post.kind, row.id, post.key);
+    }
+    touch(row.guild_id, 'cancelled', row.id);
   }
 
   /** Ends the current round: a winner, a runoff, or (for a tied runoff) a random pick. */

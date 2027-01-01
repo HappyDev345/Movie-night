@@ -249,6 +249,8 @@ Run `/movie-night` and enter a date (`friday`, `14/02`, `2027-02-14`; day before
 
 **Too few movies at the suggestion deadline:** with one, it wins. With none, the night is cancelled and the channel is told.
 
+**Cancelling** a night posts a new cancellation message, and changes its earlier reminders, voting notices and winner announcement to say it is cancelled.
+
 **Admin Controls** (on the card) can add, edit or remove movies, open or close voting early, change the date and time, cancel, or restore a deleted announcement. A deleted Discord event is recreated; cancel from Admin Controls instead.
 
 **Statuses** are shared across a bot's servers, so live details only appear when it serves one server.

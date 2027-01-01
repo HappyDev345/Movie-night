@@ -163,3 +163,22 @@ test('the database is copied before an upgrade', (context) => {
   openDatabase(file, { warn() {} }).close();
   assert.ok(existsSync(`${file}.backup-v2`));
 });
+
+test('cancelling posts a new message and rewrites the earlier posts', async () => {
+  const t = setup();
+  const n = await t.night();
+  await t.at(t.event(n.id).opens_at);
+  t.store.vote(GUILD, n.id, 'a', n.movies[0]);
+  await t.at(t.event(n.id).starts_at - HOUR);
+  const old = t.channel.all().filter((m) => !idsOf(m).includes('mn:panel'));
+  assert.ok(old.length >= 3, 'voting notice, winner and reminder');
+  await t.admin(`mn:cancel:${n.id}`);
+  for (const message of old) {
+    assert.match(textOf(message), /Cancelled:.*will not be going ahead/);
+    assert.equal(idsOf(message).length, 0, 'no buttons left');
+  }
+  assert.equal(t.posts(/🚫 Movie night cancelled/).length, 1);
+  await t.at(t.clock.now + HOUR);
+  assert.equal(t.channel.all().length, old.length + 2, 'card, old posts and one notice');
+  assert.deepEqual(t.errors, []);
+});
