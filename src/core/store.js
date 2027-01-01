@@ -4,7 +4,8 @@ const { UserError } = require('./errors');
 const { parseWhen, checkTimezone } = require('./time');
 const { plan, runoffEnd, HOUR, MIN_NOTICE } = require('./schedule');
 
-const LIMITS = { movies: 100 };
+// Defaults and the allowed range for the per-server settings.
+const LIMITS = { total: 15, perMember: 3, maxTotal: 100, maxPerMember: 10 };
 const VOTE_REFRESH = 5_000; // at most one card redraw per this long while votes arrive
 const ACTIVE = ['scheduled', 'collecting_suggestions', 'voting', 'runoff', 'winner_announced'];
 const SUGGESTING = ['scheduled', 'collecting_suggestions'];
@@ -108,6 +109,17 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
   const activeEvent = (guildId) => get(`SELECT * FROM events WHERE guild_id = ? AND status IN (${ACTIVE_SQL})`, guildId);
   const movies = (eventId) => all('SELECT * FROM movies WHERE event_id = ? ORDER BY id', eventId);
 
+  const totalLimit = (eventId) => guild(byId(eventId).guild_id).total_limit;
+
+  /** One check for every way a movie gets added: TMDB, members and organisers. */
+  function assertRoom(eventId) {
+    const limit = totalLimit(eventId);
+    const count = movies(eventId).length;
+    if (count >= limit) {
+      throw new UserError(`The suggestion limit has been reached: ${count} of ${limit} movies are on the list.`);
+    }
+  }
+
   function movie(eventId, movieId) {
     const row = get('SELECT * FROM movies WHERE id = ? AND event_id = ?', movieId, eventId);
     if (!row) throw new UserError('That movie is no longer an option.');
@@ -122,9 +134,7 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
 
   function insertMovie(eventId, item, source, userId = null) {
     if (findDuplicate(eventId, item)) throw new UserError(`“${item.title}” is already on the list.`);
-    if (movies(eventId).length >= LIMITS.movies) {
-      throw new UserError(`A movie night can have at most ${LIMITS.movies} movies.`);
-    }
+    assertRoom(eventId);
     run(`INSERT INTO movies (event_id, title, year, link, source, suggested_by, tmdb_id, overview, poster_url, rating)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, eventId, item.title, item.year ?? null, item.link ?? null, source,
     userId, item.tmdbId ?? null, item.overview ?? null, item.posterUrl ?? null, item.rating ?? null);
@@ -193,7 +203,7 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
 
   function startVoting(row) {
     let closesAt = row.closes_at;
-    // Opening late (the bot was off, or too few movies): still give people a chance.
+    // Opening late (the bot was off): still give people a chance.
     if (closesAt <= now()) closesAt = now() + Math.min(HOUR, Math.max(60_000, Math.round((row.starts_at - now()) / 2)));
     setState(row, { status: 'voting', opens_at: now(), closes_at: closesAt });
     touch(row.guild_id, 'voting', row.id);
@@ -202,14 +212,14 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
   /** One due transition for an event. Returns true if something moved. */
   function step(row) {
     const t = now();
+    // Suggestions close at the deadline, however many movies there are.
     if (row.status === 'collecting_suggestions' && t >= row.opens_at) {
       const list = movies(row.id);
-      if (list.length >= 2 && t < row.starts_at) { startVoting(row); return true; }
-      if (t >= row.closes_at || t >= row.starts_at) {
-        if (!list.length) cancel(row, 'Nobody suggested a movie in time.');
-        else declare(row, list[random(list.length)].id, list.length === 1 ? 'only' : 'random');
-        return true;
-      }
+      if (!list.length) cancel(row, 'Nobody suggested a movie in time.');
+      else if (list.length === 1) declare(row, list[0].id, 'only');
+      else if (t < row.starts_at) startVoting(row);
+      else declare(row, list[random(list.length)].id, 'random'); // offline until after the start
+      return true;
     }
     if (row.status === 'voting' && t >= row.closes_at) { closeRound(row); return true; }
     if (row.status === 'runoff' && t >= row.runoff_ends_at) { closeRound(row); return true; }
@@ -248,7 +258,7 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
   }
 
   return {
-    db, now, guild, event, byId, movies, movie, results, roundOf, changed, touch, activeEvent, findDuplicate,
+    db, now, guild, event, byId, totalLimit, movies, movie, results, roundOf, changed, touch, activeEvent, findDuplicate,
 
     currentEvent(guildId) {
       return activeEvent(guildId) ?? get('SELECT * FROM events WHERE guild_id = ? ORDER BY id DESC LIMIT 1', guildId);
@@ -264,9 +274,13 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
         const pick = (value, column, fallback) => (value !== undefined && value !== null ? value : old?.[column] ?? fallback);
         const zone = checkTimezone(pick(input.timezone, 'timezone', 'UTC'));
         const duration = pick(input.durationMin, 'duration_min', 150);
-        const limit = pick(input.suggestionLimit, 'suggestion_limit', 3);
+        const limit = pick(input.suggestionLimit, 'suggestion_limit', LIMITS.perMember);
+        const total = pick(input.totalLimit, 'total_limit', LIMITS.total);
+        if (!(total >= 2 && total <= LIMITS.maxTotal)) throw new UserError(`The total limit must be 2 to ${LIMITS.maxTotal}.`);
         if (!(duration >= 30 && duration <= 720)) throw new UserError('Duration must be 30 to 720 minutes.');
-        if (!(limit >= 1 && limit <= 10)) throw new UserError('The suggestion limit must be 1 to 10.');
+        if (!(limit >= 1 && limit <= LIMITS.maxPerMember)) {
+          throw new UserError(`The per-member limit must be 1 to ${LIMITS.maxPerMember}.`);
+        }
         const reminders = input.reminders == null ? old?.reminders ?? '1440,60,10' : parseReminders(input.reminders).join(',');
         const role = input.organiserRoleId === undefined ? old?.organiser_role_id ?? null : input.organiserRoleId;
         run(`INSERT INTO guilds (guild_id, channel_id, timezone, organiser_role_id, voice_channel_id, duration_min,
@@ -277,6 +291,7 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
                suggestion_limit = excluded.suggestion_limit, statuses = excluded.statuses`,
         guildId, pick(input.channelId, 'channel_id'), zone, role, pick(input.voiceChannelId, 'voice_channel_id', null),
         duration, reminders, limit, Number(pick(input.statuses, 'statuses', 1)));
+        run('UPDATE guilds SET total_limit = ? WHERE guild_id = ?', total, guildId);
         // A newly chosen voice channel applies to the active night.
         run(`UPDATE events SET discord_hash = NULL, discord_next_at = 0, discord_attempts = 0
              WHERE guild_id = ? AND status IN (${ACTIVE_SQL})`, guildId);
@@ -428,11 +443,12 @@ function createStore(db, { now = () => Date.now(), random = randomInt } = {}) {
     /** How many more this member may suggest, checking that suggestions are open. */
     checkCanSuggest(guildId, eventId, userId) {
       const row = inState(event(guildId, eventId), SUGGESTING, 'Suggestions are closed.');
-      if (row.opens_at <= now() && movies(row.id).length >= 2) throw new UserError('Suggestions are closed.');
+      if (row.opens_at <= now()) throw new UserError('Suggestions are closed.');
+      assertRoom(row.id);
       const limit = guild(guildId).suggestion_limit;
       const mine = movies(row.id).filter((m) => m.suggested_by === userId).length;
       if (mine >= limit) throw new UserError(`You can suggest up to ${limit} movies per night.`);
-      return limit - mine;
+      return Math.min(limit - mine, guild(guildId).total_limit - movies(row.id).length);
     },
 
     suggest(guildId, eventId, userId, item) {

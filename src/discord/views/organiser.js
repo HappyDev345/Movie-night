@@ -1,5 +1,5 @@
 'use strict';
-const { LIMITS, EDITABLE, ACTIVE, SUGGESTING } = require('../../core/store');
+const { EDITABLE, ACTIVE, SUGGESTING } = require('../../core/store');
 const {
   STATUS, ButtonStyle, safe, movieText, fitLines, plural, embed, button, rows, page, pager, select, view,
 } = require('./common');
@@ -40,7 +40,7 @@ function manage(store, event, notice) {
   const lines = [
     ...(notice ? [notice, ''] : []),
     ...eventSummary(store, event),
-    `🎞️ ${plural(movies.length, 'movie')} (max ${LIMITS.movies})`,
+    `🎞️ ${plural(movies.length, 'movie')} (limit ${store.totalLimit(event.id)})`,
     '',
     active ? 'Everything runs automatically. These controls are only for changes.' : '',
     ...problems(store, event),

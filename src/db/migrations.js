@@ -201,4 +201,11 @@ module.exports = [
   DROP TABLE messages;
   ALTER TABLE messages_new RENAME TO messages;
   `,
+  // 4: a total suggestion limit, and restore the 48 hour deadline on nights that were given an earlier one.
+  `
+  ALTER TABLE guilds ADD COLUMN total_limit INTEGER NOT NULL DEFAULT 15;
+  UPDATE events SET opens_at = starts_at - 172800000, closes_at = starts_at - 43200000
+    WHERE status IN ('scheduled','collecting_suggestions') AND opens_at < starts_at - 172800000
+      AND starts_at - 172800000 > CAST(strftime('%s','now') AS INTEGER) * 1000;
+  `,
 ];

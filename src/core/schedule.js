@@ -10,7 +10,7 @@ const MIN_NOTICE = HOUR;
  */
 function plan(startsAt, now) {
   const notice = startsAt - now;
-  if (notice >= VOTING_LEAD + HOUR) return { opensAt: startsAt - VOTING_LEAD, closesAt: startsAt - CLOSE_LEAD };
+  if (notice > VOTING_LEAD) return { opensAt: startsAt - VOTING_LEAD, closesAt: startsAt - CLOSE_LEAD };
   const closesAt = notice >= 2 * CLOSE_LEAD ? startsAt - CLOSE_LEAD : now + Math.round(notice * 0.8);
   return { opensAt: now + Math.round((closesAt - now) / 2), closesAt };
 }

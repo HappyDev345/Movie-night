@@ -99,13 +99,11 @@ test('too few movies never leaves a night stuck', async () => {
   const lonely = setup();
   const one = await lonely.night({ movies: 'Heat' });
   await lonely.at(lonely.event(one.id).opens_at);
-  assert.equal(lonely.event(one.id).status, 'collecting_suggestions');
-  await lonely.at(lonely.event(one.id).closes_at);
   assert.equal(lonely.event(one.id).winner_movie_id, one.movies[0]);
 
   const empty = setup();
   const none = await empty.night({ movies: null });
-  await empty.at(empty.event(none.id).closes_at);
+  await empty.at(empty.event(none.id).opens_at);
   assert.equal(empty.event(none.id).status, 'cancelled');
   assert.equal(empty.posts(/Nobody suggested/).filter((m) => !idsOf(m).length).length, 1);
 });

@@ -87,7 +87,7 @@ test('the old bot’s database is left alone and a new one is used beside it', (
   for (let start = 0; start < 2; start += 1) {
     const db = openDatabase(file, quiet);
     assert.equal(db.name, path.join(dir, 'movie-nights-v2.sqlite'));
-    assert.equal(db.pragma('user_version', { simple: true }), 3);
+    assert.equal(db.pragma('user_version', { simple: true }), 4);
     db.close();
   }
   const untouched = new Database(file, { readonly: true });

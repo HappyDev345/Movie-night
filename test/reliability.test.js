@@ -142,6 +142,7 @@ test('statuses rotate, show live details and stay generic across servers', async
 test('large nights stay within Discord limits', async () => {
   const t = setup();
   const long = (i) => `${'_*'.repeat(40)} ${i}`;
+  t.store.configureGuild(GUILD, { totalLimit: 100 });
   const n = await t.night({ movies: Array.from({ length: 100 }, (_, i) => `${long(i)} (2000) https://example.com/${'a'.repeat(160)}`).join('\n') });
   assert.equal(n.movies.length, 100);
   const pages = [await t.press(`mn:view:${n.id}:19`), await t.admin('mn:panel'), await t.admin(`mn:movies:${n.id}:3`)];

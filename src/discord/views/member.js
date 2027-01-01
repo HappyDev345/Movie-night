@@ -18,12 +18,15 @@ const isVoting = (event) => event.status === 'voting' || event.status === 'runof
 const hasTotals = (store, event) => isVoting(event) || ['winner_announced', 'completed'].includes(event.status);
 const winnerOf = (store, event) => store.movies(event.id).find((m) => m.id === event.winner_movie_id);
 
+// Enough to show a whole list at the default limit. Longer lists say how many more there are.
+const CARD_MOVIES = 25;
+
 /** Status line, date and whatever deadline comes next. */
 function eventSummary(store, event) {
   const status = STATUS[event.status];
   const lines = [`${status.icon} **${status.label}**`, `📅 ${time(event.starts_at)} (${time(event.starts_at, 'R')})`];
   if (SUGGESTING.includes(event.status)) {
-    lines.push(`🗳️ Voting opens ${time(event.opens_at, 'f')} (${time(event.opens_at, 'R')})`);
+    lines.push(`⏰ Suggestions close and voting opens ${time(event.opens_at, 'f')} (${time(event.opens_at, 'R')})`);
   } else if (event.status === 'voting') {
     lines.push('🔒 Suggestions closed', `⏰ Voting closes ${time(event.closes_at, 'f')} (${time(event.closes_at, 'R')})`);
   } else if (event.status === 'runoff') {
@@ -70,18 +73,19 @@ function card(store, guildId, marker) {
   let poster = null;
 
   if (SUGGESTING.includes(event.status)) {
-    lines.push('', `**Suggestions (${movies.length})**`);
+    const limit = store.totalLimit(event.id);
+    lines.push('', `**Suggestions (${movies.length}/${limit})**`);
     lines.push(movies.length
-      ? fitLines(movies.slice(0, 12).map((m) => `• ${movieText(m, { links: false })} · ${sourceOf(m)}`), 1800)
+      ? fitLines(movies.slice(0, CARD_MOVIES).map((m) => `• ${movieText(m, { links: false })} · ${sourceOf(m)}`), 3200)
       : event.status === 'scheduled' ? '*Finding a few movies…*' : '*Nothing yet. Be the first!*');
-    if (movies.length > 12) lines.push(`*…and ${movies.length - 12} more in Movie details*`);
+    if (movies.length > CARD_MOVIES) lines.push(`*…and ${movies.length - CARD_MOVIES} more in Movie details*`);
+    if (movies.length >= limit) lines.push('', '📋 **The suggestion limit has been reached.** No more movies can be added.');
     if (event.note) lines.push('', `⚠️ ${event.note}`);
-    if (event.opens_at <= store.now() && movies.length < 2) lines.push('', '⚠️ Voting starts once there are at least 2 movies.');
   } else if (isVoting(event)) {
     const results = store.results(event.id, store.roundOf(event));
     if (event.status === 'runoff') lines.push('', '**⚔️ It was a tie! Vote again between these:**');
-    lines.push('', fitLines(results.rows.slice(0, 8).map(barLine), 2000));
-    if (results.rows.length > 8) lines.push(`*…and ${results.rows.length - 8} more in All results*`);
+    lines.push('', fitLines(results.rows.slice(0, CARD_MOVIES).map(barLine), 3200));
+    if (results.rows.length > CARD_MOVIES) lines.push(`*…and ${results.rows.length - CARD_MOVIES} more in All results*`);
     poster = results.total ? results.rows[0].poster_url : null;
   } else if (event.status !== 'cancelled') {
     const winner = winnerOf(store, event);
@@ -226,7 +230,7 @@ const LOGO = path.join(__dirname, '..', '..', '..', 'assets', 'tmdb-logo.png');
 
 function help() {
   const built = embed('❔ How Movie Night works', [
-  '**Suggest:** press 💡 and type a title. Suggestions close 48 hours before the movie.',
+  '**Suggest:** press 💡 and type a title. Each night has a limit for the whole list and for each member. Suggestions close 48 hours before the movie.',
   '**Vote:** press 🗳️ and pick. One vote each, change it any time. Totals are public; who voted for what is private.',
   '**Ties:** a one-hour tie-breaker runs. If that ties too, the bot picks one of them at random.',
   '**Results:** the winner is announced automatically, and reminders follow.',

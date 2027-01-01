@@ -103,7 +103,8 @@ Run `/movie-night-setup` with a `voice_channel`. Every other option is optional,
 | `timezone` | `DEFAULT_TIMEZONE` |
 | `duration` | 150 minutes |
 | `reminders` | `24h, 1h, 10m` (`none` to disable) |
-| `suggestion_limit` | 3 per member |
+| `suggestion_limit` | 3 per member (1 to 10) |
+| `total_limit` | 15 movies per night (2 to 100) |
 | `statuses` | On |
 | `organiser_role` | None. `@everyone` clears it |
 
@@ -122,11 +123,13 @@ Run `/movie-night` and enter a date (`friday`, `14/02`, `2027-02-14`; day before
 | Start | Discord event becomes active |
 | Start + duration | Night is completed |
 
-**Short notice** (under 49 hours): voting closes 12 hours before, or with under 24 hours' notice after 80% of the remaining time. Suggestions get half the time until then. A tie-breaker is shortened if the movie is near.
+**Suggestion limits:** `total_limit` counts every movie on the list, including TMDB picks and organiser additions. `suggestion_limit` applies to each member. Lowering a limit never removes movies already listed. Suggestions close only at the deadline.
+
+**Short notice** (48 hours or less): there is no 48 hour deadline left to use. Voting closes 12 hours before, or with under 24 hours' notice after 80% of the remaining time. Suggestions get half the time until then. A tie-breaker is shortened if the movie is near.
 
 **Ties:** only the tied movies go to a tie-breaker and everyone votes again. A second tie is settled at random. Both are recorded (**Admin Controls → Statistics**). If nobody votes, all movies count as tied.
 
-**Too few movies:** with one, suggestions stay open until the voting deadline and then it wins. With none, the night is cancelled and the channel is told.
+**Too few movies at the suggestion deadline:** with one, it wins. With none, the night is cancelled and the channel is told.
 
 **Admin Controls** (on the card) can add, edit or remove movies, open or close voting early, change the date and time, cancel, or restore a deleted announcement. A deleted Discord event is recreated; cancel from Admin Controls instead.
 
